@@ -10,20 +10,23 @@
     "test": "nx run-many -t test"
   },
   "devDependencies": {
+    "@nestjs/common": "^12.0.1",
+    "@nestjs/core": "^12.0.1",
+    "@nestjs/microservices": "^12.3.3",
+    "@nestjs/platform-express": "^12.5.1",
     "@nx/js": "24.0.0",
     "@swc-node/register": "1.11.1",
     "@swc/core": "1.15.8",
     "@swc/helpers": "0.5.18",
     "@types/node": "^24.0.0",
+    "class-transformer": "^0.5.1",
+    "class-validator": "^0.15.1",
     "nx": "24.0.0",
-    "tslib": "^2.3.0",
-    "typescript": "~6.0.3",
-    "@nestjs/common": "^12.0.1",
-    "@nestjs/core": "^12.0.1",
-    "@nestjs/microservices": "^12.3.3",
-    "@nestjs/platform-express": "^12.5.1",
+    "oxlint": "^1.91.0",
     "reflect-metadata": "^0.2.2",
-    "rxjs": "^7.8.0"
+    "rxjs": "^7.8.0",
+    "tslib": "^2.3.0",
+    "typescript": "~6.0.3"
   },
   "packageManager": "npm@10.9.7"
 }
