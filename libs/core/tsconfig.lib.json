@@ -10,15 +10,7 @@
     "emitDecoratorMetadata": true,
     "strictPropertyInitialization": false
   },
-  "include": [
-    "src/index.ts",
-    "../health/src/**/*.ts",
-    "../service-discovery-client/src/**/*.ts"
-  ],
-  "exclude": [
-    "../health/src/**/*.spec.ts",
-    "../service-discovery-client/src/**/*.spec.ts"
-  ],
+  "include": ["src/**/*.ts"],
   "references": [
     {
       "path": "../service-discovery-client/tsconfig.lib.json"

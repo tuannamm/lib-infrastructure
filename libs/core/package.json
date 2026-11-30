@@ -19,6 +19,8 @@
     "name": "infrastructure-core"
   },
   "dependencies": {
+    "@org/health": "^0.0.1",
+    "@org/service-discovery-client": "^0.0.1",
     "tslib": "^2.3.0"
   },
   "peerDependencies": {

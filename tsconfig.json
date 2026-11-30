@@ -1,0 +1,28 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compileOnSave": false,
+  "files": [],
+  "references": [
+    {
+      "path": "./libs/service-discovery-client"
+    },
+    {
+      "path": "./libs/database"
+    },
+    {
+      "path": "./libs/keycloak"
+    },
+    {
+      "path": "./libs/rabbitmq"
+    },
+    {
+      "path": "./libs/health"
+    },
+    {
+      "path": "./libs/redis"
+    },
+    {
+      "path": "./libs/core"
+    }
+  ]
+}
