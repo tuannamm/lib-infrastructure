@@ -26,6 +26,9 @@
     },
     {
       "path": "./libs/gateway-rpc"
+    },
+    {
+      "path": "./libs/pagination"
     }
   ]
 }

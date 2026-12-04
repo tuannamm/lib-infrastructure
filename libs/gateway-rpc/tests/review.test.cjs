@@ -81,9 +81,9 @@ test('spec issues explain all causes', () => {
 });
 
 test('unsafe numeric strings fail and pagination options fail immediately', () => {
-  const Query = w.PageQuery({ defaultLimit: 10, maxLimit: 100 });
+  const Legacy = w.PageQuery({ defaultLimit: 10, maxLimit: 100 });
   fail(
-    () => w.parseGatewayInput(Query, { page: '99999999999999999999999' }),
+    () => w.parseGatewayInput(Legacy, { page: '99999999999999999999999' }),
     ['page'],
   );
   for (const options of [
@@ -94,6 +94,28 @@ test('unsafe numeric strings fail and pagination options fail immediately', () =
     { defaultLimit: NaN, maxLimit: 10 },
   ])
     assert.throws(() => w.PageQuery(options), /Invalid PageQuery/);
+
+  const { defineListSpec, PaginationError } = require('@lib-infrastructure/pagination');
+  const spec = defineListSpec({
+    sortable: { createdAt: { field: 'createdAt', type: 'date' } },
+    defaultSort: { by: 'createdAt', order: 'desc' },
+    limit: { default: 10, max: 100 },
+  });
+  const Query = w.CursorPageQuery(spec);
+  fail(
+    () => w.parseGatewayInput(Query, { limit: '99999999999999999999999' }),
+    ['limit'],
+  );
+  for (const invalidSpec of [
+    null,
+    {},
+    { defaultLimit: 10, maxLimit: 100 },
+    { sortable: {}, defaultSort: { by: 'x', order: 'asc' }, limit: { default: 1, max: 10 } },
+    { sortable: { a: { field: 'a', type: 'number' } }, defaultSort: { by: 'a', order: 'asc' }, limit: { default: 10, max: 1 } },
+    { sortable: { a: { field: 'a', type: 'date', nullable: true } }, defaultSort: { by: 'a', order: 'asc' }, limit: { default: 1, max: 10 } },
+    { sortable: { a: { field: 'a', type: 'string' } }, defaultSort: { by: 'a', order: 'asc' }, limit: { default: 1, max: 10 } },
+  ])
+    assert.throws(() => w.CursorPageQuery(invalidSpec), PaginationError);
 });
 
 test('DTO declaration checks are cached', () => {

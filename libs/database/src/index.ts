@@ -16,3 +16,13 @@ export type { Connection as DatabaseConnection } from 'mongoose';
 export { createDatabaseIndicator } from './lib/indicator';
 export type { DatabaseOptions, DatabaseAsyncOptions } from './lib/options';
 export { DatabaseError } from './lib/database-error';
+export {
+  paginate,
+  MAX_FLAT_OR_BRANCHES,
+  type PaginateOptions,
+} from './lib/paginate';
+export {
+  assertIndexedList,
+  DEFAULT_OR_KEY_ALLOWANCE,
+  type AssertIndexedListOptions,
+} from './lib/assert-indexed-list';

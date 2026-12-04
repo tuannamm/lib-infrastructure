@@ -26,16 +26,51 @@
           "build"
         ],
         "cache": false
+      },
+      "test:pagination": {
+        "dependsOn": [],
+        "cache": false
+      },
+      "test:pagination:reference": {
+        "dependsOn": [],
+        "cache": false
+      },
+      "test:pagination:mutants": {
+        "dependsOn": [],
+        "cache": false
+      },
+      "test:pagination:mongo": {
+        "dependsOn": [
+          "build"
+        ],
+        "cache": false
+      },
+      "test:pagination:isolated": {
+        "dependsOn": [
+          "build"
+        ],
+        "cache": false
+      },
+      "test:pagination:fixture": {
+        "dependsOn": [],
+        "cache": false
       }
     }
   },
   "dependencies": {
+    "@lib-infrastructure/pagination": "^0.0.1",
     "tslib": "^2.3.0"
   },
   "scripts": {
     "test": "node --test tests/unit.test.cjs",
-    "test:integration": "node --test tests/integration.test.cjs",
-    "lint": "oxlint src/ tests/"
+    "test:integration": "node --test tests/integration.test.cjs tests/pagination.integration.test.cjs",
+    "lint": "oxlint src/ tests/",
+    "test:pagination": "node --test tests/pagination/reference.test.cjs tests/pagination/mutation.test.cjs",
+    "test:pagination:reference": "node --test tests/pagination/reference.test.cjs",
+    "test:pagination:mutants": "node --test tests/pagination/mutation.test.cjs",
+    "test:pagination:mongo": "node --test tests/pagination/mongo.test.cjs",
+    "test:pagination:isolated": "node tests/pagination/isolated-mongo.cjs conformance",
+    "test:pagination:fixture": "node tests/pagination/isolated-mongo.cjs fixture"
   },
   "engines": {
     "node": ">=24.9.0"

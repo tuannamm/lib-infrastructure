@@ -1,0 +1,33 @@
+{
+  "name": "@lib-infrastructure/pagination",
+  "version": "0.0.1",
+  "private": true,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    "./package.json": "./package.json",
+    ".": {
+      "@org/source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "nx": {
+    "name": "pagination",
+    "targets": {
+      "test": {
+        "dependsOn": [
+          "build"
+        ],
+        "cache": false
+      }
+    }
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.cjs",
+    "lint": "oxlint src/ tests/"
+  },
+  "engines": {
+    "node": ">=24.9.0"
+  }
+}

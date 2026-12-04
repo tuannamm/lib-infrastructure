@@ -17,6 +17,7 @@ const {
   ToArray,
   RequireAtLeastOne,
   PageQuery,
+  CursorPageQuery,
   statusFromTable,
 } = lib;
 const fail = (fn, fields, message = 'Invalid input fields') =>
@@ -181,13 +182,63 @@ test('custom validators and at least one field', () => {
   );
 });
 test('pagination and status table', () => {
-  class Query extends PageQuery({ defaultLimit: 20, maxLimit: 100 }) {}
-  assert.deepEqual({ ...parse(Query, {}) }, { page: 1, limit: 20 });
+  class LegacyQuery extends PageQuery({ defaultLimit: 20, maxLimit: 100 }) {}
+  assert.deepEqual({ ...parse(LegacyQuery, {}) }, { page: 1, limit: 20 });
   assert.deepEqual(
-    { ...parse(Query, { page: '2', limit: '40' }) },
+    { ...parse(LegacyQuery, { page: '2', limit: '40' }) },
     { page: 2, limit: 40 },
   );
-  fail(() => parse(Query, { page: '0', limit: '101' }), ['limit', 'page']);
+  fail(() => parse(LegacyQuery, { page: '0', limit: '101' }), ['limit', 'page']);
+
+  const { defineListSpec } = require('@lib-infrastructure/pagination');
+  const spec = defineListSpec({
+    sortable: {
+      createdAt: { field: 'createdAt', type: 'date' },
+      name: { field: 'name', type: 'string', maxLength: 100 },
+    },
+    defaultSort: { by: 'createdAt', order: 'desc' },
+    limit: { default: 20, max: 100 },
+    filters: ['status'],
+    indexedShapes: [['status']],
+  });
+  class Query extends CursorPageQuery(spec) {}
+  assert.deepEqual(
+    { ...parse(Query, {}) },
+    { sort: 'createdAt', order: 'desc', limit: 20 },
+  );
+  const longCursor = 'a'.repeat(spec.maxCursorLength);
+  assert.deepEqual(
+    {
+      ...parse(Query, {
+        sort: 'name',
+        order: 'asc',
+        limit: '40',
+        cursor: longCursor,
+      }),
+    },
+    { sort: 'name', order: 'asc', limit: 40, cursor: longCursor },
+  );
+  const anchorUuid = 'b7ff7c45-6704-4d14-a009-bf6b65d888c1';
+  assert.deepEqual(
+    { ...parse(Query, { anchor: anchorUuid, limit: '10' }) },
+    { sort: 'createdAt', order: 'desc', limit: 10, anchor: anchorUuid },
+  );
+  fail(() => parse(Query, { page: '1' }), ['page']);
+  fail(() => parse(Query, { sort: 'unknown', order: 'sideways', limit: '101' }), [
+    'limit',
+    'order',
+    'sort',
+  ]);
+  fail(() => parse(Query, { limit: '0' }), ['limit']);
+  fail(() => parse(Query, { cursor: 'bad+char=' }), ['cursor']);
+  fail(() => parse(Query, { cursor: 'a'.repeat(spec.maxCursorLength + 1) }), [
+    'cursor',
+  ]);
+  fail(() => parse(Query, { anchor: 'not-a-uuid' }), ['anchor']);
+  fail(() => parse(Query, { cursor: 'eyJ2IjoxfQ', anchor: anchorUuid }), [
+    'anchor',
+    'cursor',
+  ]);
   const status = statusFromTable({ MISSING: 404 });
   assert.equal(status('MISSING'), 404);
   assert.equal(status('other'), 500);
@@ -251,6 +302,33 @@ test('filter maps valid errors and rejects invalid map payloads', async () => {
     await assert.rejects(
       firstValueFrom(filter.catch('bad', host)),
       (e) => e.statusCode === 500 && e.message === 'Internal sample error',
+    );
+    const { PaginationError } = require('@lib-infrastructure/pagination');
+    await assert.rejects(
+      firstValueFrom(
+        filter.catch(
+          new PaginationError('CURSOR_MISMATCH', 'Cursor filter mismatch'),
+          host,
+        ),
+      ),
+      (e) =>
+        e.statusCode === 400 &&
+        e.code === 'VALIDATION_ERROR' &&
+        e.message === 'Cursor filter mismatch' &&
+        e.details?.reason === 'CURSOR_MISMATCH',
+    );
+    await assert.rejects(
+      firstValueFrom(
+        filter.catch(
+          new PaginationError('INVALID_SPEC', 'Sort field "name" is null on doc-secret-123'),
+          host,
+        ),
+      ),
+      (e) =>
+        e.statusCode === 500 &&
+        e.code === 'INTERNAL_ERROR' &&
+        e.message === 'Internal sample error' &&
+        !JSON.stringify(e).includes('doc-secret-123'),
     );
     assert.deepEqual(logs[0], {
       requestId: 'r',

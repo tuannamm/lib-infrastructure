@@ -5,8 +5,20 @@ import {
 } from '@nestjs/common';
 import { RpcException } from '@nestjs/microservices';
 import { throwError } from 'rxjs';
+import {
+  PaginationError,
+  type PaginationErrorReason,
+} from '@lib-infrastructure/pagination';
 import type { GatewayRpcError } from './contract';
 import { GatewayInputError } from './errors';
+
+const CLIENT_PAGINATION_REASONS: ReadonlySet<PaginationErrorReason> = new Set([
+  'INVALID_CURSOR',
+  'CURSOR_MISMATCH',
+  'CURSOR_AND_ANCHOR',
+  'INVALID_SORT',
+  'INVALID_LIMIT',
+]);
 function valid(value: unknown): value is GatewayRpcError {
   if (!value || typeof value !== 'object') return false;
   const e = value as Record<string, unknown>;
@@ -36,6 +48,16 @@ export function createGatewayErrorFilter(options: {
     catch(error: unknown, host: ArgumentsHost) {
       let candidate: unknown;
       if (error instanceof GatewayInputError) candidate = error.toPayload();
+      else if (
+        error instanceof PaginationError &&
+        CLIENT_PAGINATION_REASONS.has(error.reason)
+      )
+        candidate = {
+          statusCode: 400,
+          code: error.code,
+          message: error.message,
+          details: { reason: error.reason },
+        };
       else if (error instanceof RpcException && valid(error.getError()))
         candidate = error.getError();
       else {

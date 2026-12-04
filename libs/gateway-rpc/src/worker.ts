@@ -8,7 +8,11 @@ export {
   ToInt,
   ToArray,
 } from './validators';
-export { PageQuery } from './pagination';
+export {
+  PageQuery,
+  CursorPageQuery,
+  type CursorPageQueryDto,
+} from './pagination';
 export {
   GatewayInput,
   NoInput,
