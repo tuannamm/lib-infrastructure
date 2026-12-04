@@ -6,7 +6,7 @@ const { IsString, ValidateNested, Allow } = require('class-validator');
 const { Type } = require('class-transformer');
 const { Controller, Module, Scope } = require('@nestjs/common');
 const { NestFactory } = require('@nestjs/core');
-const { MessagePattern, Transport } = require('@nestjs/microservices');
+const { MessagePattern, Payload, Transport } = require('@nestjs/microservices');
 const root = require('../dist');
 const w = require('../dist/worker');
 const fail = (fn, fields) =>
@@ -131,45 +131,45 @@ test('DTO declaration checks are cached', () => {
   assert.equal(constructed, 3); // once for boot validation, once per transformed instance
 });
 
-test('handler scan accepts constructors and instances and rejects conflicting markers', () => {
+test('handler scan accepts constructors and instances and reports invalid @Payload', () => {
   class Bad {
-    run() {}
+    run(_input) {}
   }
-  method(MessagePattern('missing'), Bad, 'run');
-  assert.deepEqual(w.findHandlersMissingInput([Bad]), ['missing']);
-  assert.deepEqual(w.findHandlersMissingInput([new Bad()]), ['missing']);
-  class Input {}
-  IsString()(Input.prototype, 'name');
-  w.GatewayInput(Input)(Bad.prototype, 'run', 0);
-  method(w.NoInput(), Bad, 'run');
-  assert.throws(
-    () => w.findHandlersMissingInput([Bad]),
-    /both GatewayInput and NoInput/,
-  );
+  method(MessagePattern('bad-payload'), Bad, 'run');
+  Payload()(Bad.prototype, 'run', 0);
+  Reflect.defineMetadata('design:paramtypes', [Object], Bad.prototype, 'run');
+  assert.equal(w.findGatewayRpcIssues([Bad]).length, 1);
+  assert.equal(w.findGatewayRpcIssues([new Bad()]).length, 1);
+  assert.match(w.findGatewayRpcIssues([Bad])[0], /Bad\.run.*bad-payload/);
 });
 
 for (const scope of [Scope.REQUEST, Scope.TRANSIENT])
-  test(`boot detects missing input on scoped controller ${scope}`, async () => {
+  test(`boot detects invalid @Payload on scoped controller ${scope}`, async () => {
     class Scoped {
-      run() {}
+      run(_input) {}
     }
     Controller({ scope })(Scoped);
     method(MessagePattern(`scoped-${scope}`), Scoped, 'run');
+    Payload()(Scoped.prototype, 'run', 0);
+    Reflect.defineMetadata(
+      'design:paramtypes',
+      [Object],
+      Scoped.prototype,
+      'run',
+    );
     class App {}
     Module({ imports: [w.GatewayRpcModule.forRoot()], controllers: [Scoped] })(
       App,
     );
-    const app = await NestFactory.createMicroservice(App, {
-      transport: Transport.TCP,
-      options: { port: 0 },
-      logger: false,
-      abortOnError: false,
-    });
-    try {
-      await assert.rejects(app.listen(), new RegExp(`scoped-${scope}`));
-    } finally {
-      await app.close();
-    }
+    await assert.rejects(
+      NestFactory.createMicroservice(App, {
+        transport: Transport.TCP,
+        options: { port: 0 },
+        logger: false,
+        abortOnError: false,
+      }),
+      new RegExp(`scoped-${scope}`),
+    );
   });
 
 test('filter strips extras from RpcException and service map payloads', async () => {

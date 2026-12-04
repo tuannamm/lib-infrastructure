@@ -6,6 +6,7 @@ const { NestFactory } = require('@nestjs/core');
 const {
   MessagePattern,
   EventPattern,
+  Payload,
   ClientProxyFactory,
   Transport,
   RpcException,
@@ -21,6 +22,9 @@ const method = (decorator, cls, name) =>
   );
 const parameter = (decorator, cls, name, index) =>
   decorator(cls.prototype, name, index);
+const paramTypes = (cls, name, types) =>
+  Reflect.defineMetadata('design:paramtypes', types, cls.prototype, name);
+
 class Input {}
 IsString()(Input.prototype, 'name');
 class ControllerImpl {
@@ -64,12 +68,11 @@ for (const [name, pattern] of [
 ])
   method(MessagePattern(pattern), ControllerImpl, name);
 method(EventPattern('event'), ControllerImpl, 'event');
-parameter(lib.GatewayInput(Input), ControllerImpl, 'run', 0);
+parameter(Payload(), ControllerImpl, 'run', 0);
 parameter(lib.CurrentActor(), ControllerImpl, 'run', 1);
 parameter(lib.RequestId(), ControllerImpl, 'run', 2);
 parameter(lib.IdempotencyKey(), ControllerImpl, 'run', 3);
-for (const name of ['empty', 'crash', 'rpc', 'optional'])
-  method(lib.NoInput(), ControllerImpl, name);
+paramTypes(ControllerImpl, 'run', [Input, Object, String, String]);
 method(
   UseFilters(
     new (lib.createGatewayErrorFilter({
@@ -99,7 +102,8 @@ Module({
   imports: [lib.GatewayRpcModule.forRoot()],
   controllers: [ControllerImpl],
 })(App);
-test('TCP microservice validates inputs, actor, metadata and errors', async () => {
+
+test('TCP microservice validates @Payload inputs, implicit no-input, actor, metadata and errors', async () => {
   const app = await NestFactory.createMicroservice(App, {
     transport: Transport.TCP,
     options: { host: '127.0.0.1', port: 0 },
@@ -190,55 +194,62 @@ test('TCP microservice validates inputs, actor, metadata and errors', async () =
     await app.close();
   }
 });
-test('boot fails for missing message input but ignores events', async () => {
+
+test('boot fails for invalid @Payload metatype but ignores events', async () => {
   class Bad {
-    bad() {}
-    event() {}
+    bad(_input) {}
+    event(_input) {}
   }
   Controller()(Bad);
-  method(MessagePattern('missing'), Bad, 'bad');
+  method(MessagePattern('bad-metatype'), Bad, 'bad');
+  parameter(Payload(), Bad, 'bad', 0);
+  paramTypes(Bad, 'bad', [Object]);
   method(EventPattern('ignored'), Bad, 'event');
-  assert.deepEqual(lib.findHandlersMissingInput([new Bad()]), ['missing']);
+  parameter(Payload(), Bad, 'event', 0);
+  paramTypes(Bad, 'event', [Object]);
+
+  const issues = lib.findGatewayRpcIssues([new Bad()]);
+  assert.equal(issues.length, 1);
+  assert.match(issues[0], /Bad\.bad/);
+  assert.match(issues[0], /bad-metatype/);
+
   class BadApp {}
   Module({ imports: [lib.GatewayRpcModule.forRoot()], controllers: [Bad] })(
     BadApp,
   );
-  const app = await NestFactory.createMicroservice(BadApp, {
-    transport: Transport.TCP,
-    options: { port: 0 },
-    logger: false,
-    abortOnError: false,
-  });
-  try {
-    await assert.rejects(app.listen(), /missing/);
-  } finally {
-    await app.close();
-  }
+  await assert.rejects(
+    NestFactory.createMicroservice(BadApp, {
+      transport: Transport.TCP,
+      options: { port: 0 },
+      logger: false,
+      abortOnError: false,
+    }),
+    /Bad\.bad.*bad-metatype/,
+  );
 });
 
 test('boot rejects a DTO declaring a reserved key', async () => {
   class BadDto {}
   IsString()(BadDto.prototype, 'user');
   class BadController {
-    bad() {}
+    bad(_input) {}
   }
   Controller()(BadController);
   method(MessagePattern('bad-dto'), BadController, 'bad');
-  parameter(lib.GatewayInput(BadDto), BadController, 'bad', 0);
+  parameter(Payload(), BadController, 'bad', 0);
+  paramTypes(BadController, 'bad', [BadDto]);
   class BadApp {}
   Module({
     imports: [lib.GatewayRpcModule.forRoot()],
     controllers: [BadController],
   })(BadApp);
-  const app = await NestFactory.createMicroservice(BadApp, {
-    transport: Transport.TCP,
-    options: { port: 0 },
-    logger: false,
-    abortOnError: false,
-  });
-  try {
-    await assert.rejects(app.listen(), /reserved keys: user/);
-  } finally {
-    await app.close();
-  }
+  await assert.rejects(
+    NestFactory.createMicroservice(BadApp, {
+      transport: Transport.TCP,
+      options: { port: 0 },
+      logger: false,
+      abortOnError: false,
+    }),
+    /BadController\.bad.*bad-dto.*reserved keys: user/,
+  );
 });

@@ -1,9 +1,20 @@
 import {
   Injectable,
   Module,
+  type ArgumentMetadata,
+  type CallHandler,
   type DynamicModule,
-  type OnApplicationBootstrap,
+  type ExecutionContext,
+  type NestInterceptor,
+  type PipeTransform,
 } from '@nestjs/common';
+import {
+  INTERCEPTORS_METADATA,
+  METHOD_METADATA,
+  PATH_METADATA,
+  PIPES_METADATA,
+  SSE_METADATA,
+} from '@nestjs/common/constants';
 import {
   DiscoveryModule,
   DiscoveryService,
@@ -14,66 +25,224 @@ import {
   PATTERN_METADATA,
 } from '@nestjs/microservices/constants';
 import { PatternHandler } from '@nestjs/microservices/enums/pattern-handler.enum';
-import { INPUT_DTO, NO_INPUT } from './decorators';
-import { assertDtoKeys } from './parse';
-export function findHandlersMissingInput(controllers: object[]): string[] {
-  const missing: string[] = [];
+import { RESERVED_KEYS } from './contract';
+import { invalidFields } from './errors';
+import { assertDtoKeys, parseGatewayInput } from './parse';
+import { isConcreteDtoClass, readPayloadParams } from './payload-metadata';
+
+/**
+ * Method-scoped RPC-only pipe attached by `GatewayRpcModule.forRoot()` to
+ * validated `@MessagePattern` handlers that declare a `@Payload()` DTO.
+ * Fails closed if invoked on a `body`/`@Payload()` parameter with property
+ * extraction or a non-concrete DTO metatype.
+ */
+@Injectable()
+export class GatewayPayloadPipe implements PipeTransform {
+  transform(value: unknown, metadata: ArgumentMetadata): unknown {
+    if (metadata.type !== 'body') return value;
+    if (metadata.data !== undefined) {
+      throw new Error(
+        `@Payload('${String(metadata.data)}') property extraction is not allowed; use @Payload() with a concrete DTO class`,
+      );
+    }
+    if (!isConcreteDtoClass(metadata.metatype)) {
+      throw new Error(
+        `@Payload() parameter must be typed as a concrete DTO class (got ${formatMetatype(metadata.metatype)})`,
+      );
+    }
+    return parseGatewayInput(metadata.metatype, value);
+  }
+}
+
+/**
+ * Method-scoped RPC-only interceptor attached by `GatewayRpcModule.forRoot()`
+ * to `@MessagePattern` handlers that declare no `@Payload()` parameter.
+ */
+@Injectable()
+export class GatewayNoInputInterceptor implements NestInterceptor {
+  intercept(ctx: ExecutionContext, next: CallHandler) {
+    if (ctx.getType() !== 'rpc') return next.handle();
+    const data: unknown = ctx.switchToRpc().getData();
+    if (!data || typeof data !== 'object' || Array.isArray(data))
+      throw invalidFields(['data']);
+    const keys = Object.keys(data).filter(
+      (key) => !(RESERVED_KEYS as readonly string[]).includes(key),
+    );
+    if (keys.length) throw invalidFields(keys);
+    return next.handle();
+  }
+}
+
+const sharedPayloadPipe = new GatewayPayloadPipe();
+const sharedNoInputInterceptor = new GatewayNoInputInterceptor();
+
+function getPrototype(controller: object): object | null {
+  if (typeof controller === 'function')
+    return (controller.prototype as object | undefined) ?? null;
+  return Object.getPrototypeOf(controller) as object | null;
+}
+
+function isHttpRouteHandler(handler: object): boolean {
+  return (
+    Reflect.getMetadata(PATH_METADATA, handler) !== undefined ||
+    Reflect.getMetadata(METHOD_METADATA, handler) !== undefined ||
+    Reflect.getMetadata(SSE_METADATA, handler) !== undefined
+  );
+}
+
+function formatHandler(
+  controller: object,
+  methodName: string,
+  handler: object,
+): string {
+  const controllerName =
+    typeof controller === 'function'
+      ? controller.name || 'AnonymousController'
+      : controller.constructor?.name || 'AnonymousController';
+  const patterns: unknown[] =
+    Reflect.getMetadata(PATTERN_METADATA, handler) ?? [];
+  const patternText = patterns.length
+    ? patterns
+        .map((pattern) =>
+          typeof pattern === 'string' ? pattern : JSON.stringify(pattern),
+        )
+        .join(', ')
+    : '<unknown>';
+  return `${controllerName}.${methodName} (pattern: ${patternText})`;
+}
+
+function formatMetatype(metatype: unknown): string {
+  if (metatype === undefined) return 'undefined';
+  if (typeof metatype === 'function')
+    return metatype.name || 'anonymous function';
+  return String(metatype);
+}
+
+function prependMetadata(
+  metadataKey: string,
+  item: object,
+  target: object,
+): void {
+  const existing =
+    (Reflect.getMetadata(metadataKey, target) as unknown[] | undefined) ?? [];
+  if (existing.includes(item)) return;
+  Reflect.defineMetadata(metadataKey, [item, ...existing], target);
+}
+
+export function findGatewayRpcIssues(controllers: object[]): string[] {
+  const issues: string[] = [];
   const scanner = new MetadataScanner();
   for (const controller of controllers) {
     if (!controller) continue;
-    const prototype =
-      typeof controller === 'function'
-        ? controller.prototype
-        : (Object.getPrototypeOf(controller) as object);
-    for (const key of scanner.getAllMethodNames(prototype)) {
-      const handler = (prototype as Record<string, object>)[key];
+    const prototype = getPrototype(controller);
+    if (!prototype) continue;
+    for (const methodName of scanner.getAllMethodNames(prototype)) {
+      const handler = (prototype as Record<string, object>)[methodName];
       if (
+        !handler ||
         Reflect.getMetadata(PATTERN_HANDLER_METADATA, handler) !==
-        PatternHandler.MESSAGE
+          PatternHandler.MESSAGE
       )
         continue;
-      const dto = Reflect.getMetadata(INPUT_DTO, handler);
-      if (dto && Reflect.getMetadata(NO_INPUT, handler))
-        throw new Error(
-          `Handler ${key} cannot use both GatewayInput and NoInput`,
+
+      const label = formatHandler(controller, methodName, handler);
+      if (isHttpRouteHandler(handler)) {
+        issues.push(
+          `${label}: dual-protocol handler is not allowed (method cannot be both an HTTP route and a @MessagePattern handler)`,
         );
-      if (dto) assertDtoKeys(dto);
-      if (!dto && !Reflect.getMetadata(NO_INPUT, handler)) {
-        const patterns: unknown[] =
-          Reflect.getMetadata(PATTERN_METADATA, handler) ?? [];
-        missing.push(
-          ...patterns.map((pattern) =>
-            typeof pattern === 'string' ? pattern : JSON.stringify(pattern),
-          ),
+      }
+
+      const payloadParams = readPayloadParams(prototype, methodName);
+      if (payloadParams.length === 0) continue;
+
+      if (payloadParams.length > 1) {
+        issues.push(
+          `${label}: multiple @Payload() parameters (${payloadParams.length}) are not allowed`,
         );
+      }
+      for (const param of payloadParams) {
+        if (param.data !== undefined) {
+          issues.push(
+            `${label}: @Payload('${String(param.data)}') property extraction is not allowed; use @Payload() with a concrete DTO class`,
+          );
+          continue;
+        }
+        if (!isConcreteDtoClass(param.metatype)) {
+          issues.push(
+            `${label}: @Payload() parameter must be typed as a concrete DTO class (got ${formatMetatype(param.metatype)})`,
+          );
+          continue;
+        }
+        try {
+          assertDtoKeys(param.metatype);
+        } catch (error) {
+          const message =
+            error instanceof Error ? error.message : String(error);
+          issues.push(`${label}: ${message}`);
+        }
       }
     }
   }
-  return missing.sort();
+  return issues.sort();
 }
-@Injectable()
-class InputRegistry implements OnApplicationBootstrap {
-  constructor(private readonly discovery: DiscoveryService) {}
-  onApplicationBootstrap(): void {
-    const missing = findHandlersMissingInput(
-      this.discovery
-        .getControllers()
-        .map((wrapper) => wrapper.metatype ?? wrapper.instance)
-        .filter(Boolean),
-    );
-    if (missing.length)
-      throw new Error(
-        `MessagePattern handlers missing GatewayInput or NoInput: ${missing.join(', ')}`,
-      );
+
+function wireMessageHandlers(controllers: object[]): void {
+  const scanner = new MetadataScanner();
+  for (const controller of controllers) {
+    if (!controller) continue;
+    const prototype = getPrototype(controller);
+    if (!prototype) continue;
+    for (const methodName of scanner.getAllMethodNames(prototype)) {
+      const handler = (prototype as Record<string, object>)[methodName];
+      if (
+        !handler ||
+        Reflect.getMetadata(PATTERN_HANDLER_METADATA, handler) !==
+          PatternHandler.MESSAGE
+      )
+        continue;
+      const payloadParams = readPayloadParams(prototype, methodName);
+      if (payloadParams.length === 0) {
+        prependMetadata(
+          INTERCEPTORS_METADATA,
+          sharedNoInputInterceptor,
+          handler,
+        );
+      } else {
+        prependMetadata(PIPES_METADATA, sharedPayloadPipe, handler);
+      }
+    }
   }
 }
+
+@Injectable()
+class GatewayRpcBootstrap {
+  constructor(private readonly discovery: DiscoveryService) {
+    // Validate and wire method-scoped RPC enhancers during DI instantiation
+    // (NestFactory.create / createMicroservice / TestingModule.compile) so
+    // invalid declarations fail closed BEFORE any HTTP or connected
+    // microservice listener can bind or start, while HTTP-only and
+    // @EventPattern handlers remain untouched.
+    const controllers = this.discovery
+      .getControllers()
+      .map((wrapper) => wrapper.metatype ?? wrapper.instance)
+      .filter(Boolean);
+    const issues = findGatewayRpcIssues(controllers);
+    if (issues.length) {
+      throw new Error(
+        `Invalid Gateway RPC @MessagePattern handlers:\n- ${issues.join('\n- ')}`,
+      );
+    }
+    wireMessageHandlers(controllers);
+  }
+}
+
 @Module({})
 export class GatewayRpcModule {
   static forRoot(): DynamicModule {
     return {
       module: GatewayRpcModule,
       imports: [DiscoveryModule],
-      providers: [InputRegistry],
+      providers: [GatewayRpcBootstrap],
     };
   }
 }

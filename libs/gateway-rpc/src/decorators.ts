@@ -1,55 +1,8 @@
-import {
-  createParamDecorator,
-  UseInterceptors,
-  type CallHandler,
-  type ExecutionContext,
-  type NestInterceptor,
-} from '@nestjs/common';
-import type { ClassConstructor } from 'class-transformer';
-import { RESERVED_KEYS } from './contract';
+import { createParamDecorator, type ExecutionContext } from '@nestjs/common';
 import type { GatewayActor } from './contract';
-import { GatewayInputError, invalidFields } from './errors';
-import { parseGatewayInput } from './parse';
-export const INPUT_DTO = Symbol('gateway:input-dto');
-export const NO_INPUT = Symbol('gateway:no-input');
+import { GatewayInputError } from './errors';
 const read = (ctx: ExecutionContext): Record<string, unknown> =>
   ctx.switchToRpc().getData<Record<string, unknown>>() ?? {};
-const inputParam = createParamDecorator(
-  (dto: ClassConstructor<object>, ctx: ExecutionContext) =>
-    parseGatewayInput(dto, ctx.switchToRpc().getData()),
-);
-export function GatewayInput<T extends object>(
-  dto: ClassConstructor<T>,
-): ParameterDecorator {
-  return (target, property, index) => {
-    if (property === undefined)
-      throw new Error('GatewayInput requires a handler');
-    Reflect.defineMetadata(
-      INPUT_DTO,
-      dto,
-      (target as Record<string | symbol, object>)[property],
-    );
-    inputParam(dto)(target, property, index);
-  };
-}
-class NoInputInterceptor implements NestInterceptor {
-  intercept(ctx: ExecutionContext, next: CallHandler) {
-    const data: unknown = ctx.switchToRpc().getData();
-    if (!data || typeof data !== 'object' || Array.isArray(data))
-      throw invalidFields(['data']);
-    const keys = Object.keys(data).filter(
-      (key) => !(RESERVED_KEYS as readonly string[]).includes(key),
-    );
-    if (keys.length) throw invalidFields(keys);
-    return next.handle();
-  }
-}
-export function NoInput(): MethodDecorator {
-  return (target, key, descriptor) => {
-    Reflect.defineMetadata(NO_INPUT, true, descriptor.value as object);
-    UseInterceptors(NoInputInterceptor)(target, key, descriptor);
-  };
-}
 export const CurrentActor: (options?: {
   optional?: boolean;
 }) => ParameterDecorator = createParamDecorator(

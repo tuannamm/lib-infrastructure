@@ -13,12 +13,16 @@ export {
   CursorPageQuery,
   type CursorPageQueryDto,
 } from './pagination';
+export { CurrentActor, RequestId, IdempotencyKey } from './decorators';
 export {
-  GatewayInput,
-  NoInput,
-  CurrentActor,
-  RequestId,
-  IdempotencyKey,
-} from './decorators';
-export { GatewayRpcModule, findHandlersMissingInput } from './input-registry';
+  GatewayRpcModule,
+  GatewayPayloadPipe,
+  GatewayNoInputInterceptor,
+  findGatewayRpcIssues,
+} from './input-registry';
+export {
+  readPayloadParams,
+  isConcreteDtoClass,
+  type PayloadParamMeta,
+} from './payload-metadata';
 export { createGatewayErrorFilter, statusFromTable } from './error-filter';

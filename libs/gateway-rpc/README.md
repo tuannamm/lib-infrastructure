@@ -36,14 +36,12 @@ Chỉ gửi `permissions` khi route cho phép chuyển tiếp quyền. Khóa tr�
 
 ```ts
 import { Controller, Module, UseFilters } from '@nestjs/common';
-import { MessagePattern } from '@nestjs/microservices';
+import { MessagePattern, Payload } from '@nestjs/microservices';
 import { IsString } from 'class-validator';
 import {
-  GatewayInput,
   GatewayRpcModule,
   CurrentActor,
   RequestId,
-  NoInput,
   OptionalField,
   createGatewayErrorFilter,
 } from '@lib-infrastructure/gateway-rpc/worker';
@@ -62,7 +60,7 @@ const ErrorFilter = createGatewayErrorFilter({
 class ExampleController {
   @MessagePattern('updateExample')
   update(
-    @GatewayInput(UpdateInput) input: UpdateInput,
+    @Payload() input: UpdateInput,
     @CurrentActor() actor: GatewayActor,
     @RequestId() requestId: string | undefined,
   ) {
@@ -70,7 +68,6 @@ class ExampleController {
   }
 
   @MessagePattern('health')
-  @NoInput()
   health() {
     return 'ok';
   }
