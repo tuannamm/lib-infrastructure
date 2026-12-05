@@ -32,6 +32,9 @@
     },
     {
       "path": "./libs/jest-preset"
+    },
+    {
+      "path": "./libs/events"
     }
   ]
 }

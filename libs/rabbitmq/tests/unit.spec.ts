@@ -7,7 +7,7 @@ const { RmqContext } = require('@nestjs/microservices');
 const { resolveRabbitMQOptions } = require('../src/lib/options');
 const { RabbitMQServer } = require('../src/lib/server');
 const { RabbitMQModule, RabbitMQService } = require('../src');
-const { formatRabbitMQLog } = require('../src/lib/safe-logger');
+const { formatRabbitMQLog, RabbitMQLogger } = require('../src/lib/safe-logger');
 const config = () =>
   resolveRabbitMQOptions({
     uri: 'amqp://localhost',
@@ -15,7 +15,7 @@ const config = () =>
     shutdownTimeoutMs: 20,
   });
 
-test('logs DNS/network and broker diagnostics while redacting credentials', () => {
+test('logs structured allowlist summaries via toSafeErrorSummary without leaking messages, multiline JSON, passwords, or cause text', () => {
   const error = Object.assign(new Error('getaddrinfo ENOTFOUND pm-rabbitmq'), {
     code: 'ENOTFOUND',
     syscall: 'getaddrinfo',
@@ -27,21 +27,103 @@ test('logs DNS/network and broker diagnostics while redacting credentials', () =
     password: 'never-log-this',
   };
   wrapped.cause = wrapped;
-  const message = formatRabbitMQLog(wrapped);
-  assert.match(message, /ENOTFOUND/);
-  assert.match(message, /hostname=pm-rabbitmq/);
-  assert.doesNotMatch(message, /private|secret|never-log-this/);
-  const safe = formatRabbitMQLog(
-    new Error(
-      'Failed amqp://private:s%40cret@broker:5672/vhost password=hidden token="sensitive value"',
-    ),
+  const parsedWrapped = JSON.parse(formatRabbitMQLog(wrapped));
+  assert.equal(parsedWrapped.name, 'Error');
+  assert.equal(parsedWrapped.code, 'ENOTFOUND');
+  assert.equal(parsedWrapped.category, 'broker_unavailable');
+  assert.match(parsedWrapped.fingerprint, /^[0-9a-f]{16}$/);
+  assert.equal(Object.hasOwn(parsedWrapped, 'message'), false);
+  assert.doesNotMatch(
+    JSON.stringify(parsedWrapped),
+    /private|secret|never-log-this|pm-rabbitmq/,
   );
-  assert.match(safe, /broker:5672/);
-  assert.doesNotMatch(safe, /private|s%40cret|hidden|sensitive value/);
-  assert.match(
-    formatRabbitMQLog(new Error('PRECONDITION_FAILED - inequivalent arg')),
-    /PRECONDITION_FAILED/,
-  );
+
+  // EV4 fixtures on RabbitMQLogger (warn & error): multiline JSON, passwords, cause text, identifier-shaped secrets
+  const logger = new RabbitMQLogger('RabbitMQPublisher');
+  const captured = [];
+  const baseProto = Object.getPrototypeOf(RabbitMQLogger.prototype);
+  const origError = baseProto.error;
+  const origWarn = baseProto.warn;
+  baseProto.error = function (msg) {
+    captured.push(String(msg));
+  };
+  baseProto.warn = function (msg) {
+    captured.push(String(msg));
+  };
+  try {
+    const ev4Fixtures = [
+      Object.assign(
+        new Error(
+          '{"password":\n"ev4-nl-secret"}\n' +
+            'https://x.local/h?%70assword=ev4-urlenc-secret\n' +
+            'Cookie: sid=ev4-cookie-1; rm=ev4-cookie-2\n' +
+            'Authorization: Digest username="u", response="ev4-digest-resp"\n' +
+            '{"session": {"a": "ev4-sess-a", "b": "ev4-sess-b"}}\n' +
+            'Authorization: Basic\r\n ZXZ0ZXN0OmZha2U=\n' +
+            '{"password":"JsonPwd\\"ev4-escaped-tail"} bearer=ev4-token alice@example.com',
+        ),
+        {
+          name: 'ev4_private_note',
+          code: 's7pass',
+          cause: new Error('cause_secret=ev4-cause-password'),
+        },
+      ),
+      '{"password":\n"ev4-raw-string-secret"}',
+    ];
+
+    logger.error('RabbitMQ publisher channel error', ev4Fixtures[0]);
+    logger.warn('RabbitMQ publisher disconnected', { err: ev4Fixtures[0] });
+    logger.error(ev4Fixtures[1]);
+    logger.warn('Shutdown deadline reached');
+
+    assert.equal(captured.length, 4);
+    const first = JSON.parse(captured[0]);
+    assert.equal(first.event, 'RabbitMQ publisher channel error');
+    assert.equal(first.name, 'Error');
+    assert.equal(first.code, 'UNKNOWN');
+    assert.equal(Object.hasOwn(first, 'message'), false);
+
+    const second = JSON.parse(captured[1]);
+    assert.equal(second.event, 'RabbitMQ publisher disconnected');
+    assert.equal(second.name, 'Error');
+    assert.equal(second.code, 'UNKNOWN');
+
+    const third = JSON.parse(captured[2]);
+    assert.equal(third.name, 'Error');
+    assert.equal(third.code, 'UNKNOWN');
+
+    const fourth = JSON.parse(captured[3]);
+    assert.equal(fourth.event, 'Shutdown deadline reached');
+
+    const allLogs = captured.join('\n');
+    for (const secret of [
+      'ev4-nl-secret',
+      'ev4-urlenc-secret',
+      'ev4-cookie-1',
+      'ev4-cookie-2',
+      'ev4-digest-resp',
+      'ev4-sess-a',
+      'ev4-sess-b',
+      'ZXZ0ZXN0OmZha2U=',
+      'JsonPwd',
+      'ev4-escaped-tail',
+      'ev4-token',
+      'alice@example.com',
+      'ev4_private_note',
+      's7pass',
+      'ev4-cause-password',
+      'ev4-raw-string-secret',
+    ]) {
+      assert.equal(
+        allLogs.includes(secret),
+        false,
+        `Expected secret "${secret}" to be absent from RabbitMQLogger output`,
+      );
+    }
+  } finally {
+    baseProto.error = origError;
+    baseProto.warn = origWarn;
+  }
 });
 
 test('resolves env at provider initialization; explicit options win; errors never reveal URI secrets', () => {
@@ -387,4 +469,184 @@ test('malformed exchange event is transferred to DLQ without retry', async () =>
   assert.equal(calls[0][1], 'unit-test.dlx');
   assert.equal(calls[0][4].headers['x-failure-reason'], 'invalid-event');
   assert.deepEqual(calls[1], ['ack']);
+});
+
+const { EVENT_VERSION_HEADER } = require('../src/lib/event');
+const { EventPublisher } = require('../src/lib/event-publisher');
+
+test('validates optional event version and rejects non-positive or non-integer versions', () => {
+  assert.equal(eventRoutingKey({ ...event(), version: 1 }), 'task.assigned');
+  assert.equal(eventRoutingKey({ ...event(), version: 12 }), 'task.assigned');
+  for (const version of [0, -1, 1.5, '1', Number.NaN, Infinity, null, true]) {
+    assert.throws(() => eventRoutingKey({ ...event(), version }), /event/);
+  }
+});
+
+test('publishEvent sets x-event-version header and supports non-mandatory mode and exchange override', async () => {
+  const service = new RabbitMQService({ ...config(), exchange: 'pm.events' });
+  const calls = [];
+  service.eventPublisher.publish = async (...args) => calls.push(args);
+  service.eventPublisher.ensureTopicExchange = async () => {};
+
+  await service.publishEvent({ ...event(), version: 2 });
+  assert.equal(calls[0][0], 'pm.events');
+  assert.equal(calls[0][3].mandatory, true);
+  assert.equal(calls[0][3].headers[EVENT_HEADER], 1);
+  assert.equal(calls[0][3].headers[EVENT_VERSION_HEADER], 2);
+
+  await service.publishEvent(event());
+  assert.equal(calls[1][3].mandatory, true);
+  assert.equal(calls[1][3].headers[EVENT_VERSION_HEADER], undefined);
+
+  await service.publishEvent(
+    { ...event(), version: 1 },
+    { mandatory: false, exchange: 'pm.override' },
+  );
+  assert.equal(calls[2][0], 'pm.override');
+  assert.equal(calls[2][3].mandatory, false);
+  assert.equal(calls[2][3].headers[EVENT_VERSION_HEADER], 1);
+
+  const noExchangeService = new RabbitMQService(config());
+  const noExchangeCalls = [];
+  const ensured = [];
+  noExchangeService.eventPublisher.publish = async (...args) =>
+    noExchangeCalls.push(args);
+  noExchangeService.eventPublisher.ensureTopicExchange = async (ex) =>
+    ensured.push(ex);
+  await assert.rejects(
+    noExchangeService.publishEvent({ ...event(), version: 1 }),
+    /RABBITMQ_EXCHANGE/,
+  );
+  await noExchangeService.publishEvent(
+    { ...event(), version: 1 },
+    { exchange: 'pm.events', mandatory: false },
+  );
+  assert.deepEqual(ensured, ['pm.events']);
+  assert.equal(noExchangeCalls[0][0], 'pm.events');
+  assert.equal(noExchangeCalls[0][3].mandatory, false);
+});
+
+test('EventPublisher supports mandatory: false while keeping mandatory: true default', async () => {
+  const publisher = new EventPublisher({ ...config(), exchange: 'pm.events' });
+  const published = [];
+  publisher.channel = {
+    publish: async (exchange, key, content, opts) => {
+      published.push({ exchange, key, content, opts });
+    },
+    addSetup: async () => {},
+    close: async () => {},
+  };
+
+  await publisher.publish('pm.events', 'task.completed', Buffer.from('{}'), {
+    headers: { 'x-event-version': 1 },
+  });
+  assert.equal(published[0].opts.mandatory, true);
+  assert.equal(published[0].opts.persistent, true);
+  assert.equal(typeof published[0].opts.headers['x-rmq-transfer-id'], 'string');
+
+  await publisher.publish('pm.events', 'task.completed', Buffer.from('{}'), {
+    mandatory: false,
+    headers: { 'x-event-version': 1 },
+  });
+  assert.equal(published[1].opts.mandatory, false);
+  assert.equal(published[1].opts.persistent, true);
+  assert.equal(published[1].opts.headers['x-rmq-transfer-id'], undefined);
+  assert.equal(published[1].opts.headers['x-event-version'], 1);
+});
+
+test('EventPublisher disconnect and channel error paths log structured summaries via RabbitMQLogger without leaking EV4 fixtures', async () => {
+  const amqpConnMgr = require('amqp-connection-manager');
+  const fakeConnection = new EventEmitter();
+  const fakeChannel = new EventEmitter();
+  fakeChannel.close = async () => {};
+  fakeConnection.close = async () => {};
+  fakeConnection.createChannel = () => fakeChannel;
+
+  const origConnect = amqpConnMgr.connect;
+  amqpConnMgr.connect = () => fakeConnection;
+
+  const captured = [];
+  const baseProto = Object.getPrototypeOf(RabbitMQLogger.prototype);
+  const origWarn = baseProto.warn;
+  const origError = baseProto.error;
+  baseProto.warn = function (msg) {
+    captured.push({ level: 'warn', msg: String(msg) });
+  };
+  baseProto.error = function (msg) {
+    captured.push({ level: 'error', msg: String(msg) });
+  };
+
+  const publisher = new EventPublisher({ ...config(), exchange: 'pm.events' });
+  try {
+    publisher.getChannel();
+
+    const ev4Err = Object.assign(
+      new Error(
+        '{"password":\n"ev4-pub-nl-secret"}; Cookie: sid=ev4-pub-c1; rm=ev4-pub-c2; ' +
+          'Authorization: Basic\r\n ZXZ0ZXN0OmZha2U=; %70assword=ev4-pub-urlenc',
+      ),
+      {
+        name: 'ev4_private_note',
+        code: 's7pass',
+        cause: new Error('password=ev4-pub-cause-secret'),
+      },
+    );
+
+    fakeConnection.emit('disconnect', { err: ev4Err });
+    fakeChannel.emit('error', ev4Err);
+    fakeChannel.emit(
+      'error',
+      Object.assign(new Error('mongodb://u:ev4-pub-uri-secret@h'), {
+        name: 'IllegalOperationError',
+        code: 'ECONNRESET',
+      }),
+    );
+
+    assert.equal(captured.length, 3);
+
+    const disc = JSON.parse(captured[0].msg);
+    assert.equal(captured[0].level, 'warn');
+    assert.equal(disc.event, 'RabbitMQ publisher disconnected');
+    assert.equal(disc.name, 'Error');
+    assert.equal(disc.code, 'UNKNOWN');
+    assert.equal(Object.hasOwn(disc, 'message'), false);
+
+    const chErr1 = JSON.parse(captured[1].msg);
+    assert.equal(captured[1].level, 'error');
+    assert.equal(chErr1.event, 'RabbitMQ publisher channel error');
+    assert.equal(chErr1.name, 'Error');
+    assert.equal(chErr1.code, 'UNKNOWN');
+    assert.equal(Object.hasOwn(chErr1, 'message'), false);
+
+    const chErr2 = JSON.parse(captured[2].msg);
+    assert.equal(chErr2.event, 'RabbitMQ publisher channel error');
+    assert.equal(chErr2.name, 'IllegalOperationError');
+    assert.equal(chErr2.code, 'ECONNRESET');
+    assert.equal(chErr2.category, 'broker_unavailable');
+    assert.equal(Object.hasOwn(chErr2, 'message'), false);
+
+    const allLogs = captured.map((c) => c.msg).join('\n');
+    for (const secret of [
+      'ev4-pub-nl-secret',
+      'ev4-pub-c1',
+      'ev4-pub-c2',
+      'ZXZ0ZXN0OmZha2U=',
+      'ev4-pub-urlenc',
+      'ev4-pub-cause-secret',
+      'ev4-pub-uri-secret',
+      'ev4_private_note',
+      's7pass',
+    ]) {
+      assert.equal(
+        allLogs.includes(secret),
+        false,
+        `Expected secret "${secret}" to be absent from EventPublisher logs`,
+      );
+    }
+  } finally {
+    await publisher.close();
+    amqpConnMgr.connect = origConnect;
+    baseProto.warn = origWarn;
+    baseProto.error = origError;
+  }
 });

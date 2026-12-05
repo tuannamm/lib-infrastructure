@@ -18,6 +18,7 @@ export {
   GatewayRpcModule,
   GatewayPayloadPipe,
   GatewayNoInputInterceptor,
+  GatewayRequestContextInterceptor,
   findGatewayRpcIssues,
 } from './input-registry';
 export {

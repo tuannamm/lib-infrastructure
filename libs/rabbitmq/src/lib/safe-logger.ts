@@ -1,62 +1,68 @@
 import { Logger } from '@nestjs/common';
+import { toSafeErrorSummary, type SafeErrorSummary } from '@lib-infrastructure/core';
 
-function redact(value: string): string {
-  return value
-    .replace(/([a-z][a-z\d+.-]*:\/\/)[^\s/]*@/gi, '$1[REDACTED]@')
-    .replace(
-      /\b(password|passwd|secret|token|authorization)(\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}\]]+)/gi,
-      '$1$2[REDACTED]',
-    );
-}
+const ALLOWED_RABBITMQ_LOG_EVENTS: ReadonlySet<string> = new Set([
+  'RabbitMQ publisher disconnected',
+  'RabbitMQ publisher channel error',
+  'Settlement failed; leaving message unacknowledged for redelivery',
+  'Shutdown deadline reached',
+  'Disconnected from RMQ. Trying to reconnect.',
+  'RabbitMQ transport failure',
+  'RabbitMQ transport error',
+]);
 
-/** Keep diagnostics, but never serialize arbitrary connection/config objects. */
+/**
+ * Formats RabbitMQ diagnostics as structured allowlist JSON via toSafeErrorSummary().
+ * Never emits raw error messages, stack traces, multiline JSON, passwords, or cause text.
+ */
 export function formatRabbitMQLog(...args: unknown[]): string {
-  const seen = new WeakSet<object>();
-  const describe = (value: unknown): string => {
-    if (typeof value === 'string') return redact(value);
-    if (!value || typeof value !== 'object' || seen.has(value)) return '';
-    seen.add(value);
-    const record = value as Record<string, unknown>;
-    const details = [
-      'message',
-      'code',
-      'syscall',
-      'hostname',
-      'address',
-      'port',
-    ].flatMap((key) => {
-      const field = record[key];
-      return typeof field === 'string' || typeof field === 'number'
-        ? [
-            key === 'message'
-              ? redact(String(field))
-              : `${key}=${redact(String(field))}`,
-          ]
-        : [];
-    });
-    for (const key of ['err', 'error', 'cause']) {
-      const nested = describe(record[key]);
-      if (nested) details.push(nested);
-    }
-    if (Array.isArray(record.errors)) {
-      for (const error of record.errors) {
-        const nested = describe(error);
-        if (nested) details.push(nested);
+  let event: string | undefined;
+  let summary: SafeErrorSummary | undefined;
+
+  for (const arg of args) {
+    if (arg === undefined || arg === null) continue;
+    if (typeof arg === 'string') {
+      if (ALLOWED_RABBITMQ_LOG_EVENTS.has(arg)) {
+        event ??= arg;
+      } else if (!summary) {
+        summary = toSafeErrorSummary(arg);
       }
+      continue;
     }
-    return details.join('; ');
+    if (!summary) {
+      summary = toSafeErrorSummary(arg);
+    }
+  }
+
+  const out: Record<string, unknown> = {
+    event: event ?? 'RabbitMQ transport error',
   };
-  return (
-    [...new Set(args.map(describe).filter(Boolean))].join(' | ') ||
-    'RabbitMQ transport failure (no diagnostic details)'
-  );
+  if (summary) {
+    out.name = summary.name;
+    out.code = summary.code;
+    out.category = summary.category;
+    if (summary.reason !== undefined) {
+      out.reason = summary.reason;
+    }
+    out.fingerprint = summary.fingerprint;
+  }
+  return JSON.stringify(out);
 }
 
 export class RabbitMQLogger extends Logger {
-  override error(...args: unknown[]): void {
-    super.error(formatRabbitMQLog(...args));
+  override log(...args: unknown[]): void {
+    super.log(formatRabbitMQLog(...args));
   }
   override warn(...args: unknown[]): void {
     super.warn(formatRabbitMQLog(...args));
+  }
+  override error(...args: unknown[]): void {
+    super.error(formatRabbitMQLog(...args));
+  }
+  override debug(...args: unknown[]): void {
+    super.debug(formatRabbitMQLog(...args));
+  }
+  override verbose(...args: unknown[]): void {
+    super.verbose(formatRabbitMQLog(...args));
   }
 }

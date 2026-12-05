@@ -12,9 +12,19 @@ import {
   type ResolvedRabbitMQOptions,
 } from './options';
 import { EventPublisher } from './event-publisher';
-import { eventRoutingKey, EVENT_HEADER, type RmqEvent } from './event';
+import {
+  eventRoutingKey,
+  EVENT_HEADER,
+  EVENT_VERSION_HEADER,
+  type RmqEvent,
+} from './event';
 import { RabbitMQClient } from './client';
 import { RabbitMQServer } from './server';
+
+export interface PublishEventOptions {
+  exchange?: string;
+  mandatory?: boolean;
+}
 
 @Injectable()
 export class RabbitMQService
@@ -48,20 +58,32 @@ export class RabbitMQService
   }
 
   /** Low-level exchange publishing; existing direct emit/send remain unchanged. */
-  async publishEvent(event: RmqEvent): Promise<void> {
+  async publishEvent(
+    event: RmqEvent,
+    options: PublishEventOptions = {},
+  ): Promise<void> {
     if (this.stopped) throw new Error('RabbitMQ is shutting down');
-    if (!this.options.exchange)
+    const exchange = options.exchange ?? this.options.exchange;
+    if (!exchange)
       throw new Error('RABBITMQ_EXCHANGE is required to publish events');
     const pattern = eventRoutingKey(event);
+    if (exchange !== this.options.exchange) {
+      await this.eventPublisher.ensureTopicExchange(exchange);
+    }
+    const headers: Record<string, unknown> = { [EVENT_HEADER]: 1 };
+    if (event.version !== undefined) {
+      headers[EVENT_VERSION_HEADER] = event.version;
+    }
     await this.eventPublisher.publish(
-      this.options.exchange,
+      exchange,
       pattern,
       Buffer.from(JSON.stringify({ pattern, data: event })),
       {
         contentType: 'application/json',
         messageId: event.id,
         correlationId: event.correlationId,
-        headers: { [EVENT_HEADER]: 1 },
+        mandatory: options.mandatory ?? true,
+        headers,
       },
     );
   }

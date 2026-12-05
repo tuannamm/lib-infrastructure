@@ -1,4 +1,9 @@
 export { DatabaseModule } from './lib/database.module';
+export {
+  UnitOfWork,
+  getUnitOfWorkToken,
+  type UnitOfWorkOptions,
+} from './lib/unit-of-work';
 export type { MongoDBFeatureOptions } from './lib/repositories.module';
 export { Entity, Field, type EntityOptions } from './lib/entity';
 export {

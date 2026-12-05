@@ -472,3 +472,84 @@ test(
   },
   45000,
 );
+
+test(
+  'non-mandatory publish succeeds without bound queues and delivers x-event-version header to wildcard observer',
+  async () => {
+    const tag = `non-mandatory-${randomUUID()}`;
+    const exchange = `${tag}.events`;
+    const overrideExchange = `${tag}.override`;
+    const observerQueue = `${tag}.observer`;
+    let connection, channel, service;
+    try {
+      connection = await amqp.connect(uri);
+      channel = await connection.createChannel();
+      service = new RabbitMQService(
+        require('../src/lib/options').resolveRabbitMQOptions({
+          uri,
+          queue: `${tag}.worker`,
+          exchange,
+          timeoutMs: 2000,
+        }),
+      );
+
+      // Zero bound queues: non-mandatory publish must succeed with broker confirm.
+      await service.publishEvent(
+        {
+          id: randomUUID(),
+          type: 'task',
+          action: 'completed',
+          version: 2,
+          source: 'w-resource-management',
+          occurredAt: new Date().toISOString(),
+          correlationId: randomUUID(),
+          data: { taskId: 't-unbound' },
+        },
+        { mandatory: false },
+      );
+
+      // Exchange override auto-asserts the topic exchange and delivers x-event-version.
+      await channel.assertExchange(overrideExchange, 'topic', { durable: true });
+      await channel.assertQueue(observerQueue, { durable: true });
+      await channel.bindQueue(observerQueue, overrideExchange, '#');
+
+      const versioned = {
+        id: randomUUID(),
+        type: 'task',
+        action: 'completed',
+        version: 3,
+        source: 'w-resource-management',
+        occurredAt: new Date().toISOString(),
+        correlationId: 'req-version-check',
+        data: { taskId: 't-versioned' },
+      };
+      await service.publishEvent(versioned, {
+        exchange: overrideExchange,
+        mandatory: false,
+      });
+
+      const delivered = await until(() =>
+        channel.get(observerQueue, { noAck: true }),
+      );
+      assert.equal(delivered.fields.routingKey, 'task.completed');
+      assert.equal(delivered.properties.headers['x-rmq-event'], 1);
+      assert.equal(delivered.properties.headers['x-event-version'], 3);
+      assert.equal(delivered.properties.messageId, versioned.id);
+      assert.equal(delivered.properties.correlationId, 'req-version-check');
+      assert.deepEqual(JSON.parse(delivered.content.toString()), {
+        pattern: 'task.completed',
+        data: versioned,
+      });
+    } finally {
+      await service?.onApplicationShutdown();
+      if (channel) {
+        await channel.deleteQueue(observerQueue).catch(() => undefined);
+        await channel.deleteExchange(exchange).catch(() => undefined);
+        await channel.deleteExchange(overrideExchange).catch(() => undefined);
+        await channel.close();
+      }
+      await connection?.close();
+    }
+  },
+  30000,
+);

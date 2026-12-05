@@ -3,6 +3,7 @@ export interface RmqEvent<T = unknown> {
   id: string;
   type: string;
   action: string;
+  version?: number;
   source: string;
   occurredAt: string;
   correlationId: string;
@@ -11,6 +12,7 @@ export interface RmqEvent<T = unknown> {
 }
 
 export const EVENT_HEADER = 'x-rmq-event';
+export const EVENT_VERSION_HEADER = 'x-event-version';
 export const RETRY_HEADER = 'x-retry-count';
 export const ORIGIN_QUEUE_HEADER = 'x-origin-queue';
 export const ORIGINAL_KEY_HEADER = 'x-original-routing-key';
@@ -30,6 +32,10 @@ export function eventRoutingKey(value: unknown): string {
     !name.test(event.type) ||
     typeof event.action !== 'string' ||
     !name.test(event.action) ||
+    (event.version !== undefined &&
+      (typeof event.version !== 'number' ||
+        !Number.isSafeInteger(event.version) ||
+        event.version < 1)) ||
     typeof event.source !== 'string' ||
     !event.source.trim() ||
     typeof event.correlationId !== 'string' ||

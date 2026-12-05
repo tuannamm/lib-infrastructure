@@ -10,6 +10,7 @@ export interface DatabaseOptions extends Pick<
   | 'auth'
   | 'tls'
   | 'replicaSet'
+  | 'directConnection'
   | 'minPoolSize'
   | 'maxPoolSize'
   | 'maxIdleTimeMS'
@@ -110,6 +111,7 @@ export function resolveDatabaseOptions(
     'autoCreate',
     'bufferCommands',
     'tls',
+    'directConnection',
   ] as const) {
     if (resolved[key] !== undefined && typeof resolved[key] !== 'boolean') {
       throw new Error(`Invalid database ${key}`);

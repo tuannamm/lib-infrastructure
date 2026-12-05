@@ -1,5 +1,5 @@
-import { Logger, Module, type DynamicModule } from '@nestjs/common';
-import { MongooseModule } from '@nestjs/mongoose';
+import { Logger, Module, type DynamicModule, type Provider } from '@nestjs/common';
+import { MongooseModule, getConnectionToken } from '@nestjs/mongoose';
 import type { Connection } from 'mongoose';
 import type { Type } from '@nestjs/common';
 import type { MongoDBRepository } from './mongodb.repository';
@@ -13,6 +13,7 @@ import {
   type DatabaseAsyncOptions,
   type DatabaseOptions,
 } from './options';
+import { UnitOfWork, getUnitOfWorkToken } from './unit-of-work';
 
 /** Sanitize before Nest/Mongoose's retry logger sees the rejected promise. */
 export function configureConnection(
@@ -45,8 +46,17 @@ class RegisteredDatabaseModule {}
 
 function register(options: DatabaseAsyncOptions): DynamicModule {
   validateConnectionName(options.connectionName);
+  const uowToken = getUnitOfWorkToken(options.connectionName);
+  const providers: Provider[] = [
+    {
+      provide: uowToken,
+      inject: [getConnectionToken(options.connectionName)],
+      useFactory: (connection: Connection) => new UnitOfWork(connection),
+    },
+  ];
   return {
     module: RegisteredDatabaseModule,
+    global: options.connectionName === undefined,
     imports: [
       MongooseModule.forRootAsync({
         connectionName: options.connectionName,
@@ -69,7 +79,8 @@ function register(options: DatabaseAsyncOptions): DynamicModule {
         },
       }),
     ],
-    exports: [MongooseModule],
+    providers,
+    exports: [MongooseModule, uowToken],
   };
 }
 

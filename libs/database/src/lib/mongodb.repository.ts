@@ -1,11 +1,16 @@
 import { Inject, type OnModuleInit, type Type } from '@nestjs/common';
-import type { Connection, Model, QueryFilter, Types } from 'mongoose';
+import type { ClientSession, Connection, Model, QueryFilter, Types } from 'mongoose';
 import {
   DatabaseError,
   DatabaseConflictError,
   DatabaseValidationError,
 } from './database-error';
 import { getEntityDefinition } from './entity';
+import {
+  getActiveTransactionSession,
+  hasMongoErrorLabel,
+  markTransientTransactionError,
+} from './unit-of-work';
 
 export const REPOSITORY_CONNECTION = Symbol('MongoDBRepositoryConnection');
 const registeredEntities = new WeakMap<Connection, Map<string, Type>>();
@@ -73,10 +78,19 @@ export abstract class MongoDBRepository<T extends object>
     });
   }
 
+  protected currentSession(): ClientSession | undefined {
+    return getActiveTransactionSession(this.model?.db ?? this.connection);
+  }
+
   protected async execute<R>(operation: () => Promise<R>): Promise<R> {
     try {
       return await operation();
     } catch (error) {
+      if (hasMongoErrorLabel(error, 'TransientTransactionError')) {
+        const dbError = new DatabaseError();
+        markTransientTransactionError(dbError);
+        throw dbError;
+      }
       const failure = error as { name?: string; code?: number };
       if (failure?.code === 11000) throw new DatabaseConflictError();
       if (
@@ -91,10 +105,13 @@ export abstract class MongoDBRepository<T extends object>
   }
 
   create(input: Partial<T>): Promise<MongoDBDocument<T>> {
-    return this.execute(
-      async () =>
-        (await this.model.create(input)).toObject() as MongoDBDocument<T>,
-    );
+    return this.execute(async () => {
+      const session = this.currentSession();
+      const doc = session
+        ? (await this.model.create([input as never], { session }))[0]
+        : await this.model.create(input);
+      return doc.toObject() as MongoDBDocument<T>;
+    });
   }
 
   find(
@@ -110,31 +127,38 @@ export abstract class MongoDBRepository<T extends object>
       ) {
         throw new DatabaseValidationError();
       }
-      return this.model
-        .find(filter, null, options)
-        .lean<MongoDBDocument<T>[]>()
-        .exec();
+      const session = this.currentSession();
+      const query = this.model.find(filter, null, options);
+      if (session) query.session(session);
+      return query.lean<MongoDBDocument<T>[]>().exec();
     });
   }
 
   findOne(filter: QueryFilter<T>): Promise<MongoDBDocument<T> | null> {
-    return this.execute(() =>
-      this.model.findOne(filter).lean<MongoDBDocument<T> | null>().exec(),
-    );
+    return this.execute(() => {
+      const session = this.currentSession();
+      const query = this.model.findOne(filter);
+      if (session) query.session(session);
+      return query.lean<MongoDBDocument<T> | null>().exec();
+    });
   }
 
   findById(id: string | Types.ObjectId): Promise<MongoDBDocument<T> | null> {
-    return this.execute(() =>
-      this.model.findById(id).lean<MongoDBDocument<T> | null>().exec(),
-    );
+    return this.execute(() => {
+      const session = this.currentSession();
+      const query = this.model.findById(id);
+      if (session) query.session(session);
+      return query.lean<MongoDBDocument<T> | null>().exec();
+    });
   }
 
   updateById(
     id: string | Types.ObjectId,
     patch: Partial<T>,
   ): Promise<MongoDBDocument<T> | null> {
-    return this.execute(() =>
-      this.model
+    return this.execute(() => {
+      const session = this.currentSession();
+      return this.model
         .findByIdAndUpdate(
           id,
           { $set: patch },
@@ -142,21 +166,29 @@ export abstract class MongoDBRepository<T extends object>
             returnDocument: 'after',
             runValidators: true,
             upsert: false,
+            ...(session ? { session } : {}),
           },
         )
         .lean<MongoDBDocument<T> | null>()
-        .exec(),
-    );
+        .exec();
+    });
   }
 
   deleteById(id: string | Types.ObjectId): Promise<boolean> {
-    return this.execute(
-      async () =>
-        (await this.model.deleteOne({ _id: id }).exec()).deletedCount === 1,
-    );
+    return this.execute(async () => {
+      const session = this.currentSession();
+      const query = this.model.deleteOne({ _id: id });
+      if (session) query.session(session);
+      return (await query.exec()).deletedCount === 1;
+    });
   }
 
   count(filter: QueryFilter<T> = {}): Promise<number> {
-    return this.execute(() => this.model.countDocuments(filter).exec());
+    return this.execute(() => {
+      const session = this.currentSession();
+      const query = this.model.countDocuments(filter);
+      if (session) query.session(session);
+      return query.exec();
+    });
   }
 }

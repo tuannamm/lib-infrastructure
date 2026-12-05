@@ -1,4 +1,5 @@
 import { Types, type Model } from 'mongoose';
+import { getActiveTransactionSession } from './unit-of-work';
 import {
   PaginationError,
   buildSeekPredicate,
@@ -289,6 +290,8 @@ export async function paginate<TResult = any, TDoc = any>(
       .find(query, projection)
       .sort(buildMongoSort(resolved.column.field, sortOrder))
       .limit(queryLimit);
+    const session = getActiveTransactionSession(model.db);
+    if (session) q = q.session(session);
     if (collation) q = q.collation(collation);
     return (await q.lean().exec()) as Record<string, unknown>[];
   };
@@ -423,8 +426,13 @@ export async function paginate<TResult = any, TDoc = any>(
     if (anchorMongoId !== null) {
       // Base scope ONLY (permissions, deletedAt: null); never user filter.
       const anchorQuery = combineClauses(scopeClause, { _id: anchorMongoId });
-      anchorDoc = (await model
-        .findOne(anchorQuery, { _id: 1, [resolved.column.field]: 1 })
+      const anchorSession = getActiveTransactionSession(model.db);
+      let anchorFind = model.findOne(anchorQuery, {
+        _id: 1,
+        [resolved.column.field]: 1,
+      });
+      if (anchorSession) anchorFind = anchorFind.session(anchorSession);
+      anchorDoc = (await anchorFind
         .lean()
         .exec()) as Record<string, unknown> | null;
     }

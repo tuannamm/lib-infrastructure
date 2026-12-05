@@ -112,11 +112,20 @@ function compileFixtures(files) {
   linkFixtureDependencies(dir);
 
   const sourcePaths = {};
-  for (const name of ['pagination', 'gateway-rpc']) {
+  for (const [name, pkgName] of [
+    ['pagination', '@lib-infrastructure/pagination'],
+    ['gateway-rpc', '@lib-infrastructure/gateway-rpc'],
+    ['core', '@lib-infrastructure/core'],
+    ['health', '@org/health'],
+    ['service-discovery-client', '@org/service-discovery-client'],
+  ]) {
     const directory = path.join(dir, 'vendor', name);
-    fs.cpSync(path.resolve(__dirname, '../../', name, 'src'), directory, { recursive: true });
-    sourcePaths[`@lib-infrastructure/${name}`] = [path.join(directory, 'index.ts')];
-    sourcePaths[`@lib-infrastructure/${name}/*`] = [path.join(directory, '*.ts')];
+    fs.cpSync(path.resolve(__dirname, '../../', name, 'src'), directory, {
+      recursive: true,
+      filter: (src) => !src.endsWith('.spec.ts'),
+    });
+    sourcePaths[pkgName] = [path.join(directory, 'index.ts')];
+    sourcePaths[`${pkgName}/*`] = [path.join(directory, '*.ts')];
   }
   const rootNames = [];
   for (const [name, content] of Object.entries(files)) {

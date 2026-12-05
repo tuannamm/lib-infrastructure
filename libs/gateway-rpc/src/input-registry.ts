@@ -25,6 +25,8 @@ import {
   PATTERN_METADATA,
 } from '@nestjs/microservices/constants';
 import { PatternHandler } from '@nestjs/microservices/enums/pattern-handler.enum';
+import { RequestContext } from '@lib-infrastructure/core';
+import { Observable } from 'rxjs';
 import { RESERVED_KEYS } from './contract';
 import { invalidFields } from './errors';
 import { assertDtoKeys, parseGatewayInput } from './parse';
@@ -73,8 +75,34 @@ export class GatewayNoInputInterceptor implements NestInterceptor {
   }
 }
 
+/**
+ * Method-scoped RPC-only interceptor attached by `GatewayRpcModule.forRoot()`
+ * to every `@MessagePattern` handler so the handler and downstream async work
+ * execute inside `RequestContext.run({ requestId })`.
+ */
+@Injectable()
+export class GatewayRequestContextInterceptor implements NestInterceptor {
+  intercept(ctx: ExecutionContext, next: CallHandler): Observable<unknown> {
+    if (ctx.getType() !== 'rpc') return next.handle();
+    const data: unknown = ctx.switchToRpc().getData();
+    const rawRequestId =
+      data && typeof data === 'object' && !Array.isArray(data)
+        ? (data as Record<string, unknown>).requestId
+        : undefined;
+    const requestId =
+      typeof rawRequestId === 'string' && rawRequestId.trim().length > 0
+        ? rawRequestId
+        : undefined;
+    const context = requestId !== undefined ? { requestId } : {};
+    return new Observable((subscriber) =>
+      RequestContext.run(context, () => next.handle().subscribe(subscriber)),
+    );
+  }
+}
+
 const sharedPayloadPipe = new GatewayPayloadPipe();
 const sharedNoInputInterceptor = new GatewayNoInputInterceptor();
+const sharedRequestContextInterceptor = new GatewayRequestContextInterceptor();
 
 function getPrototype(controller: object): object | null {
   if (typeof controller === 'function')
@@ -210,6 +238,11 @@ function wireMessageHandlers(controllers: object[]): void {
       } else {
         prependMetadata(PIPES_METADATA, sharedPayloadPipe, handler);
       }
+      prependMetadata(
+        INTERCEPTORS_METADATA,
+        sharedRequestContextInterceptor,
+        handler,
+      );
     }
   }
 }

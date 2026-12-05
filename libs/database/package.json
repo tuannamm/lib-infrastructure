@@ -10,6 +10,10 @@
       "@org/source": "./src/index.ts",
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./testing": {
+      "types": "./testing/mongo-replica-set.d.ts",
+      "default": "./testing/mongo-replica-set.cjs"
     }
   },
   "nx": {
