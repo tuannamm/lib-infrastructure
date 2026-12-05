@@ -52,6 +52,6 @@ Cấu hình sai (thiếu `PORT`, URL sai, tên service sai...) làm service **kh
 ## Phát triển lib
 
 ```bash
-npm exec nx build service-discovery-client     # tsc → dist (CJS)
-npm exec nx test service-discovery-client      # Vitest, chạy được trên Node 22
+npm exec -- nx build service-discovery-client     # tsc → dist (CJS)
+npm exec -- nx test service-discovery-client   # Jest + ts-jest, source specs; Node >=24.9
 ```

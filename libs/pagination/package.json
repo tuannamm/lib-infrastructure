@@ -16,18 +16,24 @@
     "name": "pagination",
     "targets": {
       "test": {
-        "dependsOn": [
-          "build"
-        ],
+        "dependsOn": [],
+        "cache": false
+      },
+      "test:integration": {
+        "dependsOn": [],
         "cache": false
       }
     }
   },
   "scripts": {
-    "test": "node --test tests/*.test.cjs",
-    "lint": "oxlint src/ tests/"
+    "test": "node -e \"require('@lib-infrastructure/jest-preset/run-jest')\" -- --config jest.config.cjs --runInBand",
+    "lint": "oxlint src/ tests/",
+    "test:integration": "node -e \"require('@lib-infrastructure/jest-preset/run-jest')\" -- --config jest.config.cjs --testMatch \"**/*.integration.spec.ts\" --testPathIgnorePatterns node_modules dist --passWithNoTests --runInBand"
   },
   "engines": {
     "node": ">=24.9.0"
+  },
+  "devDependencies": {
+    "@lib-infrastructure/jest-preset": "^0.0.1"
   }
 }

@@ -1,7 +1,7 @@
 {
   "name": "@org/service-discovery-client",
   "version": "0.0.1",
-  "description": "NestJS module: tự đăng ký service lên Service Registry (heartbeat, huỷ đăng ký khi tắt)",
+  "description": "NestJS module: t\u1ef1 \u0111\u0103ng k\u00fd service l\u00ean Service Registry (heartbeat, hu\u1ef7 \u0111\u0103ng k\u00fd khi t\u1eaft)",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
@@ -13,10 +13,21 @@
     }
   },
   "scripts": {
-    "test": "vitest run"
+    "test": "node -e \"require('@lib-infrastructure/jest-preset/run-jest')\" -- --config jest.config.cjs --runInBand",
+    "test:integration": "node -e \"require('@lib-infrastructure/jest-preset/run-jest')\" -- --config jest.integration.config.cjs --runInBand --passWithNoTests"
   },
   "nx": {
-    "name": "service-discovery-client"
+    "name": "service-discovery-client",
+    "targets": {
+      "test": {
+        "dependsOn": [],
+        "cache": true
+      },
+      "test:integration": {
+        "dependsOn": [],
+        "cache": false
+      }
+    }
   },
   "dependencies": {
     "tslib": "^2.3.0"
@@ -29,7 +40,10 @@
   },
   "devDependencies": {
     "@nestjs/testing": "^12.0.1",
-    "vitest": "^4.1.2"
+    "@lib-infrastructure/jest-preset": "0.0.1",
+    "@types/jest": "^30.0.0",
+    "jest": "^30.0.0",
+    "ts-jest": "^29.4.0"
   },
   "files": [
     "dist",

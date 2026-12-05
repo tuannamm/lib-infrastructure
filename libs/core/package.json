@@ -6,6 +6,7 @@
   "types": "./dist/core/src/index.d.ts",
   "exports": {
     ".": {
+      "@org/source": "./src/index.ts",
       "types": "./dist/core/src/index.d.ts",
       "default": "./dist/core/src/index.js"
     },
@@ -16,7 +17,17 @@
     "!dist/**/*.tsbuildinfo"
   ],
   "nx": {
-    "name": "infrastructure-core"
+    "name": "infrastructure-core",
+    "targets": {
+      "test": {
+        "dependsOn": [],
+        "cache": true
+      },
+      "test:integration": {
+        "dependsOn": [],
+        "cache": false
+      }
+    }
   },
   "dependencies": {
     "@org/health": "^0.0.1",
@@ -28,5 +39,15 @@
     "@nestjs/core": "^12.0.1",
     "@nestjs/microservices": "^12.3.3",
     "reflect-metadata": "^0.2.2"
+  },
+  "scripts": {
+    "test": "node -e \"require('@lib-infrastructure/jest-preset/run-jest')\" -- --config jest.config.cjs --runInBand",
+    "test:integration": "node -e \"require('@lib-infrastructure/jest-preset/run-jest')\" -- --config jest.integration.config.cjs --runInBand --passWithNoTests"
+  },
+  "devDependencies": {
+    "@lib-infrastructure/jest-preset": "0.0.1",
+    "@types/jest": "^30.0.0",
+    "jest": "^30.0.0",
+    "ts-jest": "^29.4.0"
   }
 }

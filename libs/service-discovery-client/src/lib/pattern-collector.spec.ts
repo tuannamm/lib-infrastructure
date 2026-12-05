@@ -56,7 +56,7 @@ describe('collectMessagePatterns', () => {
     const moduleRef = await Test.createTestingModule({
       imports: [FixtureModule],
     }).compile();
-    const warn = vi.fn();
+    const warn = jest.fn();
 
     const patterns = collectMessagePatterns(
       moduleRef.get(DiscoveryService),

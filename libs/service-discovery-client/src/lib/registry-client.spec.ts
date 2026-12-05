@@ -25,7 +25,7 @@ function fakeFetch(...responses: Array<Response | Error>) {
     headers: Record<string, string>;
     body?: unknown;
   }> = [];
-  const fn = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+  const fn = jest.fn(async (url: string | URL | Request, init?: RequestInit) => {
     calls.push({
       url: String(url),
       method: init?.method,
@@ -44,7 +44,7 @@ function create(
   overrides: Partial<RegistryClientOptions> = {},
   patterns = ['user.getById'],
 ) {
-  const logger = { log: vi.fn(), warn: vi.fn(), error: vi.fn() };
+  const logger = { log: jest.fn(), warn: jest.fn(), error: jest.fn() };
   const client = new RegistryClient({ ...options, ...overrides }, patterns, {
     fetch: fetchFn,
     logger,
@@ -53,7 +53,7 @@ function create(
 }
 
 describe('RegistryClient', () => {
-  afterEach(() => vi.useRealTimers());
+  afterEach(() => jest.useRealTimers());
 
   it('registers with a full PUT (service, advertise host, port, patterns)', async () => {
     const { fn, calls } = fakeFetch(ok());
@@ -81,7 +81,7 @@ describe('RegistryClient', () => {
   });
 
   it('heartbeats on the interval the registry returns, logging only once', async () => {
-    vi.useFakeTimers();
+    jest.useFakeTimers();
     const { fn, calls } = fakeFetch(
       ok('created', 1_000),
       ok('renewed', 1_000),
@@ -90,7 +90,7 @@ describe('RegistryClient', () => {
     const { client, logger } = create(fn);
 
     await client.start();
-    await vi.advanceTimersByTimeAsync(2_000);
+    await jest.advanceTimersByTimeAsync(2_000);
 
     expect(calls).toHaveLength(3);
     expect(calls.every((c) => c.method === 'PUT')).toBe(true); // heartbeat = đăng ký lại đầy đủ
@@ -99,7 +99,7 @@ describe('RegistryClient', () => {
   });
 
   it('keeps running when the registry is down and registers once it comes back', async () => {
-    vi.useFakeTimers();
+    jest.useFakeTimers();
     const { fn } = fakeFetch(
       new Error('ECONNREFUSED'),
       new Error('ECONNREFUSED'),
@@ -110,7 +110,7 @@ describe('RegistryClient', () => {
     await expect(client.start()).resolves.toBeUndefined(); // không ném lỗi
     expect(client.currentState).toBe('unreachable');
 
-    await vi.advanceTimersByTimeAsync(1_000);
+    await jest.advanceTimersByTimeAsync(1_000);
 
     expect(client.currentState).toBe('registered');
     expect(logger.warn).toHaveBeenCalledTimes(1); // không log lại mỗi lần thử
@@ -153,13 +153,13 @@ describe('RegistryClient', () => {
   });
 
   it('deregisters on stop() and stops heartbeating', async () => {
-    vi.useFakeTimers();
+    jest.useFakeTimers();
     const { fn, calls } = fakeFetch(ok(), new Response(null, { status: 204 }));
     const { client } = create(fn);
     await client.start();
 
     await client.stop();
-    await vi.advanceTimersByTimeAsync(20_000);
+    await jest.advanceTimersByTimeAsync(20_000);
 
     expect(calls.map((c) => c.method)).toEqual(['PUT', 'DELETE']);
     expect(calls[1].url).toBe('http://registry:8500/v1/instances/echo-1');

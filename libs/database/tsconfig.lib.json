@@ -14,6 +14,9 @@
   "references": [
     {
       "path": "../pagination/tsconfig.lib.json"
+    },
+    {
+      "path": "../jest-preset/tsconfig.lib.json"
     }
   ]
 }

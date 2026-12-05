@@ -17,6 +17,10 @@
     },
     {
       "path": "../health/tsconfig.lib.json"
+    },
+    {
+      "path": "../jest-preset/tsconfig.lib.json"
     }
-  ]
+  ],
+  "exclude": ["src/**/*.spec.ts"]
 }

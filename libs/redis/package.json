@@ -16,15 +16,11 @@
     "name": "redis",
     "targets": {
       "test": {
-        "dependsOn": [
-          "build"
-        ],
-        "cache": false
+        "dependsOn": [],
+        "cache": true
       },
       "test:integration": {
-        "dependsOn": [
-          "build"
-        ],
+        "dependsOn": [],
         "cache": false
       }
     }
@@ -43,7 +39,13 @@
     "node": ">=24.9.0"
   },
   "scripts": {
-    "test": "node --test tests/unit.test.cjs",
-    "test:integration": "node --test tests/integration.test.cjs"
+    "test": "node -e \"require('@lib-infrastructure/jest-preset/run-jest')\" -- --config jest.config.cjs --runInBand",
+    "test:integration": "node -e \"require('@lib-infrastructure/jest-preset/run-jest')\" -- --config jest.integration.config.cjs --runInBand --passWithNoTests"
+  },
+  "devDependencies": {
+    "@lib-infrastructure/jest-preset": "0.0.1",
+    "@types/jest": "^30.0.0",
+    "jest": "^30.0.0",
+    "ts-jest": "^29.4.0"
   }
 }

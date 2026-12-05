@@ -152,13 +152,13 @@ RPC không áp dụng RETRY_COUNT: lỗi vẫn trả về caller và NACK không
 Từ workspace root, dùng Node 24:
 
 ```sh
-npm exec nx run rabbitmq:test
+npm exec -- nx run rabbitmq:test
 npm exec nx run rabbitmq:typecheck
 docker compose up -d rabbitmq
-npm exec nx run rabbitmq:test:integration
+npm exec -- nx run-many -t test:integration -p rabbitmq
 ```
 
-Integration test dùng queue UUID và tự dọn queue/exchange, không purge queue ứng dụng. Đặt `RABBITMQ_TEST_URI` để đổi broker. Bao gồm event/RPC, handler lỗi/guard, DLQ, TCP, replica, reconnect và startup/shutdown deadline.
+Integration tests start a disposable `rabbitmq:4-alpine` Docker container on a random loopback port, use UUID queues, and remove the container after the suite. Docker is required; no shared broker is used. Bao gồm event/RPC, handler lỗi/guard, DLQ, TCP, replica, reconnect và startup/shutdown deadline.
 
 ## Migration
 

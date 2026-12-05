@@ -1,3 +1,5 @@
+const originalEnv = process.env;
+function stubEnv(name: string, value: string) { process.env[name] = value; }
 import {
   Controller,
   Module,
@@ -18,7 +20,7 @@ import { ServiceDiscoveryModule } from './service-discovery.module';
 
 /**
  * Tích hợp thật: microservice TCP thật + "registry" là một HTTP server giả ghi lại request.
- * Chạy trên Vitest nên không vướng lỗi ESM của Jest.
+ * Runs against source with the shared Jest preset.
  */
 
 @Controller()
@@ -122,11 +124,12 @@ describe('ServiceDiscoveryModule', () => {
   const apps: INestMicroservice[] = [];
 
   beforeEach(async () => {
+    process.env = { ...originalEnv };
     registry = await startFakeRegistry();
   });
 
   afterEach(async () => {
-    vi.unstubAllEnvs();
+    process.env = originalEnv;
     await Promise.all(
       apps.splice(0).map((a) => a.close().catch(() => undefined)),
     );
@@ -151,10 +154,10 @@ describe('ServiceDiscoveryModule', () => {
 
   it('registers once the port really accepts connections, with the scanned message patterns', async () => {
     const port = await freePort();
-    vi.stubEnv('REGISTRY_URL', registry.url);
-    vi.stubEnv('PORT', String(port));
-    vi.stubEnv('SERVICE_NAME', 'user');
-    vi.stubEnv('SERVICE_ADVERTISE_HOST', '127.0.0.1');
+    stubEnv('REGISTRY_URL', registry.url);
+    stubEnv('PORT', String(port));
+    stubEnv('SERVICE_NAME', 'user');
+    stubEnv('SERVICE_ADVERTISE_HOST', '127.0.0.1');
     const app = await create(ServiceDiscoveryModule.forRoot(), port); // forRoot() KHÔNG tham số: mọi thứ từ env
 
     // init() chạy hook bootstrap nhưng CHƯA mở cổng: chưa được đăng ký.
@@ -203,7 +206,7 @@ describe('ServiceDiscoveryModule', () => {
   });
 
   it('does nothing (and does not fail) when REGISTRY_URL is not set', async () => {
-    vi.stubEnv('REGISTRY_URL', '');
+    stubEnv('REGISTRY_URL', '');
     const port = await freePort();
     const app = await create(ServiceDiscoveryModule.forRoot(), port);
 
@@ -214,7 +217,7 @@ describe('ServiceDiscoveryModule', () => {
   });
 
   it('fails fast, before opening the port, when it is enabled but PORT is missing', async () => {
-    vi.stubEnv('PORT', '');
+    stubEnv('PORT', '');
     await expect(
       create(
         ServiceDiscoveryModule.forRoot({ registryUrl: registry.url }),

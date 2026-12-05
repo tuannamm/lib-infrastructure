@@ -1,0 +1,40 @@
+{
+  "name": "@lib-infrastructure/jest-preset",
+  "version": "0.0.1",
+  "private": true,
+  "main": "./src/index.cjs",
+  "exports": {
+    ".": "./src/index.cjs",
+    "./package.json": "./package.json",
+    "./run-jest": "./src/run-jest.cjs"
+  },
+  "nx": {
+    "name": "jest-preset",
+    "targets": {
+      "test": {
+        "dependsOn": []
+      },
+      "test:integration": {
+        "dependsOn": [],
+        "cache": false
+      }
+    }
+  },
+  "dependencies": {
+    "ts-jest": "^29.4.5",
+    "tsconfig-paths": "^4.2.0"
+  },
+  "peerDependencies": {
+    "jest": "^30.2.0",
+    "typescript": ">=5.0 <7"
+  },
+  "scripts": {
+    "test": "node -e \"require('@lib-infrastructure/jest-preset/run-jest')\" -- --config jest.config.cjs --runInBand",
+    "test:integration": "node -e \"require('@lib-infrastructure/jest-preset/run-jest')\" -- --config jest.config.cjs --testMatch \"**/*.integration.spec.ts\" --testPathIgnorePatterns node_modules dist --passWithNoTests --runInBand",
+    "lint": "oxlint src/ tests/",
+    "build": "tsc --build tsconfig.lib.json"
+  },
+  "bin": {
+    "backend-jest": "./src/run-jest.cjs"
+  }
+}

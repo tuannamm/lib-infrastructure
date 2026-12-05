@@ -16,42 +16,10 @@
     "name": "database",
     "targets": {
       "test": {
-        "dependsOn": [
-          "build"
-        ],
+        "dependsOn": [],
         "cache": false
       },
       "test:integration": {
-        "dependsOn": [
-          "build"
-        ],
-        "cache": false
-      },
-      "test:pagination": {
-        "dependsOn": [],
-        "cache": false
-      },
-      "test:pagination:reference": {
-        "dependsOn": [],
-        "cache": false
-      },
-      "test:pagination:mutants": {
-        "dependsOn": [],
-        "cache": false
-      },
-      "test:pagination:mongo": {
-        "dependsOn": [
-          "build"
-        ],
-        "cache": false
-      },
-      "test:pagination:isolated": {
-        "dependsOn": [
-          "build"
-        ],
-        "cache": false
-      },
-      "test:pagination:fixture": {
         "dependsOn": [],
         "cache": false
       }
@@ -62,15 +30,9 @@
     "tslib": "^2.3.0"
   },
   "scripts": {
-    "test": "node --test tests/unit.test.cjs",
-    "test:integration": "node --test tests/integration.test.cjs tests/pagination.integration.test.cjs",
     "lint": "oxlint src/ tests/",
-    "test:pagination": "node --test tests/pagination/reference.test.cjs tests/pagination/mutation.test.cjs",
-    "test:pagination:reference": "node --test tests/pagination/reference.test.cjs",
-    "test:pagination:mutants": "node --test tests/pagination/mutation.test.cjs",
-    "test:pagination:mongo": "node --test tests/pagination/mongo.test.cjs",
-    "test:pagination:isolated": "node tests/pagination/isolated-mongo.cjs conformance",
-    "test:pagination:fixture": "node tests/pagination/isolated-mongo.cjs fixture"
+    "test": "node -e \"require('@lib-infrastructure/jest-preset/run-jest')\" -- --config jest.config.cjs --runInBand",
+    "test:integration": "node -e \"require('@lib-infrastructure/jest-preset/run-jest')\" -- --config jest.integration.config.cjs --runInBand"
   },
   "engines": {
     "node": ">=24.9.0"
@@ -82,5 +44,8 @@
     "mongoose": "^9.12.0",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.2"
+  },
+  "devDependencies": {
+    "@lib-infrastructure/jest-preset": "^0.0.1"
   }
 }

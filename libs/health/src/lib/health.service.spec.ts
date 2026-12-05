@@ -74,7 +74,7 @@ describe('HealthService', () => {
   });
 
   it('caches within cacheMs and shares the in-flight run', async () => {
-    const check = vi.fn(up);
+    const check = jest.fn(up);
     const s = make([{ name: 'db', check }], { cacheMs: 10_000 });
     await Promise.all([s.check('ready'), s.check('ready')]);
     await s.check('ready');

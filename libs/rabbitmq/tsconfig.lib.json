@@ -11,5 +11,9 @@
     "emitDecoratorMetadata": true
   },
   "include": ["src/**/*.ts"],
-  "references": []
+  "references": [
+    {
+      "path": "../jest-preset/tsconfig.lib.json"
+    }
+  ]
 }

@@ -94,8 +94,8 @@ Explicit `app.close()` also performs cleanup. Logs exclude URIs, credentials and
 ## Verification
 
 ```sh
-npm exec nx -- run-many -t build typecheck test -p redis
-npm exec nx -- run redis:test:integration
+npm exec -- nx run-many -t build typecheck test -p redis
+npm exec -- nx run-many -t test:integration -p redis
 ```
 
-Integration tests require local Redis at `redis://127.0.0.1:6379`; set `REDIS_TEST_URI` to override. The reconnect test uses a TCP proxy and requires a plain `redis://` test endpoint.
+Integration tests start a disposable `redis:7.4-alpine` Docker container on a random loopback port and remove it after the suite. Docker is required; no shared Redis is used. The reconnect case adds a local TCP proxy.
