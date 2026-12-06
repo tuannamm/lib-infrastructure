@@ -3,6 +3,18 @@ import type { Channel } from 'amqplib';
 export interface DeadLetterTopology {
   dlx: string;
   dlq: string;
+  exchange?: string;
+  retryDelaysMs?: readonly number[];
+}
+
+export function retryQueueName(queue: string, delay: number): string {
+  const label =
+    delay % 60000 === 0
+      ? `${delay / 60000}m`
+      : delay % 1000 === 0
+        ? `${delay / 1000}s`
+        : `${delay}ms`;
+  return `${queue}.retry.${label}`;
 }
 
 export function queueOptions(queue: string, dlx = `${queue}.dlx`) {
@@ -24,4 +36,19 @@ export async function declareTopology(
   await channel.assertQueue(topology.dlq, { durable: true });
   await channel.bindQueue(topology.dlq, topology.dlx, queue);
   await channel.assertQueue(queue, queueOptions(queue, topology.dlx));
+  if (topology.exchange) {
+    for (const delay of topology.retryDelaysMs ?? []) {
+      await channel.assertQueue(retryQueueName(queue, delay), {
+        durable: true,
+        arguments: {
+          'x-queue-type': 'quorum',
+          'x-message-ttl': delay,
+          'x-dead-letter-exchange': '',
+          'x-dead-letter-routing-key': queue,
+          'x-dead-letter-strategy': 'at-least-once',
+          'x-overflow': 'reject-publish',
+        },
+      });
+    }
+  }
 }

@@ -1,3 +1,5 @@
+import { toSafeErrorSummary } from '@lib-infrastructure/core';
+import { isNonRetryableError } from './non-retryable-error';
 import { randomUUID } from 'node:crypto';
 import {
   ServerRMQ,
@@ -23,7 +25,7 @@ import {
 } from './event';
 import type { ResolvedRabbitMQOptions } from './options';
 import { withDeadline } from './options';
-import { declareTopology, queueOptions } from './topology';
+import { declareTopology, queueOptions, retryQueueName } from './topology';
 import { RabbitMQLogger } from './safe-logger';
 
 /** Native RMQ transport with topology, settlement and draining owned by the lib. */
@@ -150,7 +152,12 @@ export class RabbitMQServer extends ServerRMQ {
           materialize(),
           concatMap(async (notification) => {
             if (notification.kind !== 'N')
-              await this.settle(context, notification.kind === 'C');
+              await this.settle(
+                context,
+                notification.kind === 'C',
+                false,
+                notification.kind === 'E' ? notification.error : undefined,
+              );
             return notification;
           }),
           dematerialize(),
@@ -200,7 +207,7 @@ export class RabbitMQServer extends ServerRMQ {
       ) {
         throw new Error('Invalid event routing or retry metadata');
       }
-    } catch {
+    } catch (error) {
       // Malformed and unroutable events cannot benefit from retry.
       this.events.set(message, {
         count: Number.isSafeInteger(count) && count >= 0 ? count : 0,
@@ -208,7 +215,12 @@ export class RabbitMQServer extends ServerRMQ {
       });
       this.active++;
       try {
-        await this.settle(new RmqContext([message, channel, key]), false, true);
+        await this.settle(
+          new RmqContext([message, channel, key]),
+          false,
+          true,
+          error,
+        );
       } finally {
         this.active--;
         if (this.active === 0) this.drained?.();
@@ -223,6 +235,7 @@ export class RabbitMQServer extends ServerRMQ {
     context: RmqContext,
     success: boolean,
     terminal = false,
+    error?: unknown,
   ): Promise<void> {
     const channel = context.getChannelRef() as Channel;
     const message = context.getMessage() as ConsumeMessage;
@@ -230,8 +243,11 @@ export class RabbitMQServer extends ServerRMQ {
     try {
       const event = this.events.get(message);
       if (!success && event) {
+        const nonRetryable = isNonRetryableError(error);
         const retry =
-          !terminal && event.count + 1 < Math.max(1, this.config.retryCount);
+          !terminal &&
+          !nonRetryable &&
+          event.count < this.config.retryDelaysMs.length;
         const headers = {
           ...message.properties.headers,
           [EVENT_HEADER]: 1,
@@ -245,13 +261,21 @@ export class RabbitMQServer extends ServerRMQ {
             ? {
                 'x-failure-reason': terminal
                   ? 'invalid-event'
-                  : 'attempts-exhausted',
+                  : nonRetryable
+                    ? 'non-retryable'
+                    : 'attempts-exhausted',
+                'x-error': JSON.stringify(toSafeErrorSummary(error)),
               }
             : {}),
         };
         await this.eventPublisher.publish(
           retry ? '' : this.config.dlx,
-          this.config.queue,
+          retry
+            ? retryQueueName(
+                this.config.queue,
+                this.config.retryDelaysMs[event.count]!,
+              )
+            : this.config.queue,
           message.content,
           {
             contentType: message.properties.contentType,

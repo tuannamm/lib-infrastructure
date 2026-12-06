@@ -6,7 +6,14 @@ const { lastValueFrom, of, throwError, Subject } = require('rxjs');
 const { RmqContext } = require('@nestjs/microservices');
 const { resolveRabbitMQOptions } = require('../src/lib/options');
 const { RabbitMQServer } = require('../src/lib/server');
-const { RabbitMQModule, RabbitMQService } = require('../src');
+const {
+  RabbitMQModule,
+  RabbitMQService,
+  NonRetryableError,
+  isNonRetryableError,
+} = require('../src');
+const { toSafeErrorSummary } = require('@lib-infrastructure/core');
+const { declareTopology } = require('../src/lib/topology');
 const { formatRabbitMQLog, RabbitMQLogger } = require('../src/lib/safe-logger');
 const config = () =>
   resolveRabbitMQOptions({
@@ -294,15 +301,15 @@ test('exchange, custom DLX/DLQ, retry defaults/validation and standard vhosts', 
     RABBITMQ_EXCHANGE: 'pm.events',
     RABBITMQ_DLX: 'pm.errors',
     RABBITMQ_DLQ: 'worker.errors',
-    RABBITMQ_RETRY_COUNT: '3',
+    RABBITMQ_RETRY_DELAYS_MS: '200,400,800',
   };
   const options = resolveRabbitMQOptions({}, env);
   assert.equal(options.uri, env.RABBITMQ_URI);
   assert.equal(options.exchange, 'pm.events');
   assert.equal(options.dlx, 'pm.errors');
   assert.equal(options.dlq, 'worker.errors');
-  assert.equal(options.retryCount, 3);
-  assert.equal(config().retryCount, 0);
+  assert.deepEqual(options.retryDelaysMs, [200, 400, 800]);
+  assert.deepEqual(config().retryDelaysMs, [5000, 30000, 120000]);
   assert.equal(config().dlx, 'unit-test.dlx');
   for (const value of [
     '',
@@ -312,13 +319,56 @@ test('exchange, custom DLX/DLQ, retry defaults/validation and standard vhosts', 
     ' 3 ',
     'Infinity',
     '9007199254740992',
+    '0',
+    '1,',
+    ',1',
+    '1,,2',
+    '1, 2',
+    '+1',
+    '1e3',
+    'NONE',
+    'none,1',
   ]) {
     assert.throws(
-      () => resolveRabbitMQOptions({}, { ...env, RABBITMQ_RETRY_COUNT: value }),
-      /RETRY_COUNT/,
+      () =>
+        resolveRabbitMQOptions({}, { ...env, RABBITMQ_RETRY_DELAYS_MS: value }),
+      /RETRY_DELAYS_MS/,
     );
   }
-  assert.equal(resolveRabbitMQOptions({ retryCount: 0 }, env).retryCount, 0);
+  assert.deepEqual(
+    resolveRabbitMQOptions({}, { ...env, RABBITMQ_RETRY_DELAYS_MS: 'none' })
+      .retryDelaysMs,
+    [],
+  );
+  assert.deepEqual(
+    resolveRabbitMQOptions({ retryDelaysMs: [] }, env).retryDelaysMs,
+    [],
+  );
+  for (const retryDelaysMs of [
+    [0],
+    [-1],
+    [1.5],
+    [NaN],
+    [Infinity],
+    ['200'],
+    'none',
+    [Number.MAX_SAFE_INTEGER + 1],
+  ]) {
+    assert.throws(
+      () => resolveRabbitMQOptions({ ...config(), retryDelaysMs }, {}),
+      /RETRY_DELAYS_MS/,
+    );
+  }
+  assert.throws(
+    () =>
+      resolveRabbitMQOptions({
+        ...config(),
+        queue: 'q'.repeat(246),
+        exchange: 'pm.events',
+      }),
+    /queue|QUEUE/,
+  );
+  assert.equal(Object.hasOwn(config(), 'retryCount'), false);
   for (const options of [
     { dlq: 'unit-test' },
     { exchange: 'pm', dlx: 'pm' },
@@ -379,10 +429,14 @@ test('only exact event handlers create bindings, never RPC handlers', () => {
   );
 });
 
-function eventFixture(retryCount, count = 0, publisher) {
+function eventFixture(
+  retryDelaysMs = [5000, 30000, 120000],
+  count = 0,
+  publisher,
+) {
   const calls = [];
   const server = new RabbitMQServer(
-    { ...config(), exchange: 'pm.events', retryCount },
+    { ...config(), exchange: 'pm.events', retryDelaysMs },
     publisher ?? {
       publish: async (...args) => calls.push(['publish', ...args]),
       close: async () => {},
@@ -410,27 +464,205 @@ function eventFixture(retryCount, count = 0, publisher) {
   };
 }
 
-test('retryCount=3 permits total three attempts; zero/one go straight to DLQ', async () => {
-  for (const [limit, count, expectedExchange] of [
-    [3, 0, ''],
-    [3, 1, ''],
-    [3, 2, 'unit-test.dlx'],
-    [0, 0, 'unit-test.dlx'],
-    [1, 0, 'unit-test.dlx'],
+test('each failure uses its TTL tier, then exhausts to DLQ with a safe error summary', async () => {
+  const error = Object.assign(new Error('password=secret\nprivate failure'), {
+    code: 'ECONNRESET',
+  });
+  for (const [delays, count, target] of [
+    [[5000, 30000, 120000], 0, 'unit-test.retry.5s'],
+    [[5000, 30000, 120000], 1, 'unit-test.retry.30s'],
+    [[5000, 30000, 120000], 2, 'unit-test.retry.2m'],
+    [[200], 0, 'unit-test.retry.200ms'],
+    [[5000, 30000, 120000], 3, 'unit-test'],
+    [[], 0, 'unit-test'],
   ]) {
-    const { server, context, calls, message } = eventFixture(limit, count);
-    await server.settle(context, false);
+    const { server, context, calls, message } = eventFixture(delays, count);
+    message.properties.headers = {
+      'x-origin-queue': 'unit-test',
+      'x-original-routing-key': 'task.assigned',
+      custom: 'preserved',
+    };
+    await server.settle(context, false, false, error);
+    const retry = count < delays.length;
     assert.equal(calls[0][0], 'publish');
-    assert.equal(calls[0][1], expectedExchange);
-    assert.equal(calls[0][2], 'unit-test');
+    assert.equal(calls[0][1], retry ? '' : 'unit-test.dlx');
+    assert.equal(calls[0][2], target);
     assert.deepEqual(calls[0][3], message.content);
-    assert.equal(
-      calls[0][4].headers[RETRY_HEADER],
-      expectedExchange === '' ? count + 1 : count,
-    );
+    const headers = calls[0][4].headers;
+    assert.equal(headers[RETRY_HEADER], retry ? count + 1 : count);
+    assert.equal(headers['x-origin-queue'], 'unit-test');
+    assert.equal(headers['x-original-routing-key'], 'task.assigned');
+    assert.equal(headers.custom, 'preserved');
+    if (!retry) {
+      assert.equal(headers['x-failure-reason'], 'attempts-exhausted');
+      assert.deepEqual(
+        JSON.parse(headers['x-error']),
+        toSafeErrorSummary(error),
+      );
+      assert.doesNotMatch(headers['x-error'], /secret|private|password/);
+    }
     assert.deepEqual(calls[1], ['ack']);
-    await server.settle(context, false);
+    await server.settle(context, false, false, error);
     assert.equal(calls.length, 2);
+  }
+});
+
+test('topology declares durable TTL tiers only for exchange consumers', async () => {
+  for (const exchange of ['', 'pm.events']) {
+    const calls = [];
+    const channel = Object.fromEntries(
+      ['assertExchange', 'assertQueue', 'bindQueue'].map((method) => [
+        method,
+        async (...args) => calls.push([method, ...args]),
+      ]),
+    );
+    await declareTopology(channel, 'unit-test', { ...config(), exchange });
+    const tiers = calls.filter(
+      (call) => call[0] === 'assertQueue' && call[1].includes('.retry.'),
+    );
+    assert.deepEqual(
+      tiers,
+      exchange
+        ? [5000, 30000, 120000].map((delay, index) => [
+            'assertQueue',
+            `unit-test.retry.${['5s', '30s', '2m'][index]}`,
+            {
+              durable: true,
+              arguments: {
+                'x-queue-type': 'quorum',
+                'x-message-ttl': delay,
+                'x-dead-letter-exchange': '',
+                'x-dead-letter-routing-key': 'unit-test',
+                'x-dead-letter-strategy': 'at-least-once',
+                'x-overflow': 'reject-publish',
+              },
+            },
+          ])
+        : [],
+    );
+  }
+});
+
+test('recognises non-retryable errors including RpcException payloads and cyclic wrappers', async () => {
+  const { RpcException } = require('@nestjs/microservices');
+  const error = new NonRetryableError('private-reason', {
+    cause: new Error('private-cause'),
+  });
+  assert.equal(error.name, 'NonRetryableError');
+  assert.equal(error.reason, 'private-reason');
+  assert.equal(error.cause.message, 'private-cause');
+  for (const wrapped of [
+    error,
+    new RpcException(error),
+    new RpcException({ nonRetryable: true }),
+    { cause: error },
+  ]) {
+    assert.equal(isNonRetryableError(wrapped), true);
+    const { server, context, calls } = eventFixture();
+    await server.settle(context, false, false, wrapped);
+    assert.equal(calls[0][1], 'unit-test.dlx');
+    assert.equal(calls[0][4].headers['x-failure-reason'], 'non-retryable');
+    assert.deepEqual(
+      JSON.parse(calls[0][4].headers['x-error']),
+      toSafeErrorSummary(wrapped),
+    );
+  }
+  const cycle = {};
+  cycle.cause = cycle;
+  for (const ordinary of [
+    null,
+    'NonRetryableError',
+    new Error('failure'),
+    { nonRetryable: false },
+    cycle,
+  ])
+    assert.equal(isNonRetryableError(ordinary), false);
+});
+
+test('handler errors reach settlement and retry returns pass routing checks', async () => {
+  for (const callback of [
+    () => {
+      throw new NonRetryableError('secret');
+    },
+    async () => throwError(() => new NonRetryableError('secret')),
+  ]) {
+    const { server, channel, calls, message } = eventFixture();
+    server.events.delete(message);
+    message.fields = { exchange: '', routingKey: 'unit-test' };
+    message.properties.headers = {
+      'x-rmq-event': 1,
+      'x-retry-count': 1,
+      'x-origin-queue': 'unit-test',
+      'x-original-routing-key': 'task.assigned',
+    };
+    server.addHandler('task.assigned', callback, true);
+    await server.handleMessage(message, channel);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(calls[0][4].headers['x-failure-reason'], 'non-retryable');
+    assert.equal(calls[0][4].headers['x-retry-count'], 1);
+  }
+});
+
+test('real Nest EventPattern pipeline preserves NonRetryableError before the default RPC filter erases it', async () => {
+  const { Controller, Module } = require('@nestjs/common');
+  const { NestFactory } = require('@nestjs/core');
+  const { EventPattern, RpcException } = require('@nestjs/microservices');
+  const { startRabbitMQ } = require('../src');
+  let invoked = 0;
+  class Handlers {
+    fail(data) {
+      invoked++;
+      const error = new NonRetryableError('private-handler-reason', {
+        cause: new Error('password=private-cause'),
+      });
+      if (data.data.wrapped) throw new RpcException(error);
+      throw error;
+    }
+  }
+  Controller()(Handlers);
+  EventPattern('task.assigned')(
+    Handlers.prototype,
+    'fail',
+    Object.getOwnPropertyDescriptor(Handlers.prototype, 'fail'),
+  );
+  class App {}
+  Module({
+    imports: [RabbitMQModule.forRoot({ ...config(), exchange: 'pm.events' })],
+    controllers: [Handlers],
+  })(App);
+  const app = await NestFactory.create(App, {
+    logger: false,
+    abortOnError: false,
+  });
+  const rabbit = app.get(RabbitMQService);
+  // Boot Nest's actual microservice listener and handler pipeline without broker I/O.
+  rabbit.server.listen = async (callback) => callback();
+  const transferred = [];
+  rabbit.server.eventPublisher.publish = async (...args) =>
+    transferred.push(args);
+  try {
+    await app.init();
+    await startRabbitMQ(app);
+    for (const wrapped of [false, true]) {
+      const { message, channel, calls } = eventFixture();
+      message.content = Buffer.from(
+        JSON.stringify({
+          pattern: 'task.assigned',
+          data: { ...event(), data: { wrapped } },
+        }),
+      );
+      await rabbit.server.handleMessage(message, channel);
+      await new Promise((resolve) => setImmediate(resolve));
+      const headers = transferred.at(-1)[3].headers;
+      assert.equal(transferred.at(-1)[0], 'unit-test.dlx');
+      assert.equal(headers['x-failure-reason'], 'non-retryable');
+      assert.equal(headers['x-retry-count'], 0);
+      assert.doesNotMatch(headers['x-error'], /private|password/);
+      assert.deepEqual(calls, [['ack']]);
+    }
+    assert.equal(invoked, 2);
+  } finally {
+    await app.close();
   }
 });
 
@@ -439,7 +671,7 @@ test('settlement waits for publish; failure leaves original unacked and recovers
   const published = new Promise((resolve) => {
     release = resolve;
   });
-  const { server, context, calls } = eventFixture(3, 0, {
+  const { server, context, calls } = eventFixture([5000, 30000, 120000], 0, {
     publish: () => published,
     close: async () => {},
   });
@@ -450,7 +682,7 @@ test('settlement waits for publish; failure leaves original unacked and recovers
   await pending;
   assert.deepEqual(calls, [['ack']]);
 
-  const failed = eventFixture(3, 0, {
+  const failed = eventFixture([5000, 30000, 120000], 0, {
     publish: async () => {
       throw new Error('unroutable');
     },
@@ -462,12 +694,16 @@ test('settlement waits for publish; failure leaves original unacked and recovers
 });
 
 test('malformed exchange event is transferred to DLQ without retry', async () => {
-  const { server, channel, calls, message } = eventFixture(3);
+  const { server, channel, calls, message } = eventFixture([
+    5000, 30000, 120000,
+  ]);
   message.content = Buffer.from('invalid json');
   server.events.delete(message);
   await server.handleMessage(message, channel);
   assert.equal(calls[0][1], 'unit-test.dlx');
   assert.equal(calls[0][4].headers['x-failure-reason'], 'invalid-event');
+  const summary = JSON.parse(calls[0][4].headers['x-error']);
+  assert.deepEqual(summary, toSafeErrorSummary(new SyntaxError('ignored')));
   assert.deepEqual(calls[1], ['ack']);
 });
 

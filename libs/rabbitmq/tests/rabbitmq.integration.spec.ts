@@ -11,10 +11,12 @@ const {
   ClientProxyFactory,
   Transport,
   RpcException,
+  Payload,
+  Ctx,
 } = require('@nestjs/microservices');
 const { firstValueFrom } = require('rxjs');
 const amqp = require('amqplib');
-const { RabbitMQModule, RabbitMQService, startRabbitMQ } = require('../src');
+const { RabbitMQModule, RabbitMQService, startRabbitMQ, NonRetryableError, isNonRetryableError } = require('../src');
 import { execFileSync } from 'node:child_process';
 
 let uri: string;
@@ -23,9 +25,10 @@ const docker = (...args: string[]) => execFileSync('docker', args, { encoding: '
 
 beforeAll(async () => {
   // Each invocation gets a dedicated broker and a random loopback port.
-  container = docker('run', '--detach', '--rm', '--label',
+  container = docker('run', '--detach', '--rm', '--name', `c1-rabbitmq-${randomUUID()}`, '--label',
     `ao.session=${process.env.AO_SESSION_ID ?? 'local-jest'}`,
-    '--publish', '127.0.0.1::5672', 'rabbitmq:4-alpine');
+    '--env', 'RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS=-rabbit dead_letter_worker_publisher_confirm_timeout 1000',
+    '--publish', '127.0.0.1::5672', 'rabbitmq:3.13-management');
   const mapped = docker('port', container, '5672/tcp').split(':').at(-1);
   uri = `amqp://127.0.0.1:${mapped}`;
   const deadline = Date.now() + 90_000;
@@ -283,195 +286,274 @@ test(
   5000,
 );
 
-test(
-  'topic events, per-queue bounded attempts, custom DLQ and unchanged RPC',
-  async () => {
-    const tag = `exchange-test-${randomUUID()}`;
-    const exchange = `${tag}.events`;
-    const dlx = `${tag}.errors`;
-    const attempts = new Map();
-    let rpcFailures = 0;
-    const applications = [];
-    const queues = [];
-    let connection, channel, legacy;
-    const makeEvent = (data = {}) => ({
-      id: randomUUID(),
-      type: 'task',
-      action: 'assigned',
-      source: 'w-task',
-      occurredAt: new Date().toISOString(),
-      correlationId: randomUUID(),
-      data,
-    });
-    async function worker(name, eventHandler, retryCount) {
-      const queue = `${tag}.${name}`;
-      queues.push(queue);
-      class Handlers {
-        assigned(event) {
-          const key = `${name}:${event.id}`;
-          const count = (attempts.get(key) ?? 0) + 1;
-          attempts.set(key, count);
-          if (
-            name !== 'b' &&
-            (event.data.alwaysFail || count <= (event.data.failUntil ?? 0))
-          ) {
-            throw new RpcException('expected-event-failure');
-          }
-        }
-        echo(data) {
-          return { value: data.value };
-        }
-        fail() {
-          rpcFailures++;
-          throw new RpcException({ code: 'RPC_FAILURE' });
+test('topic TTL tiers, safe exhaustion, real Nest non-retryable handling, custom DLQ and unchanged RPC', async () => {
+  const tag = `exchange-test-${randomUUID()}`;
+  const exchange = `${tag}.events`;
+  const dlx = `${tag}.errors`;
+  const attempts = new Map();
+  const deliveryTimes = new Map();
+  const deliveries = new Map();
+  let rpcFailures = 0;
+  const applications = [];
+  const queues = [];
+  let connection, channel, legacy;
+  const makeEvent = (data = {}) => ({
+    id: randomUUID(),
+    type: 'task',
+    action: 'assigned',
+    source: 'w-task',
+    occurredAt: new Date().toISOString(),
+    correlationId: randomUUID(),
+    data,
+  });
+  async function worker(name, eventHandler, retryDelaysMs = [200, 400, 800]) {
+    const queue = `${tag}.${name}`;
+    queues.push(queue);
+    class Handlers {
+      assigned(event, context) {
+        const key = `${name}:${event.id}`;
+        const count = (attempts.get(key) ?? 0) + 1;
+        attempts.set(key, count);
+        deliveries.set(key, [...(deliveries.get(key) ?? []), context.getMessage()]);
+        deliveryTimes.set(key, [...(deliveryTimes.get(key) ?? []), Date.now()]);
+        if (event.data.nonRetryable)
+          throw new NonRetryableError('password=private-nest-failure');
+        if (event.data.wrappedError)
+          throw new RpcException(
+            new NonRetryableError('private-wrapped-error'),
+          );
+        if (event.data.wrappedNonRetryable)
+          throw new RpcException({
+            nonRetryable: true,
+            reason: 'private-wrapped',
+          });
+        if (event.data.errorWithNonRetryableCause)
+          throw new Error('private-outer-wrapper', {
+            cause: new NonRetryableError('private-inner-cause'),
+          });
+        if (
+          name !== 'b' &&
+          (event.data.alwaysFail || count <= (event.data.failUntil ?? 0))
+        ) {
+          throw new RpcException('expected-event-failure');
         }
       }
-      Controller()(Handlers);
-      if (eventHandler)
-        EventPattern('task.assigned')(
-          Handlers.prototype,
-          'assigned',
-          Object.getOwnPropertyDescriptor(Handlers.prototype, 'assigned'),
-        );
-      MessagePattern('rpc.echo')(
-        Handlers.prototype,
-        'echo',
-        Object.getOwnPropertyDescriptor(Handlers.prototype, 'echo'),
-      );
-      MessagePattern('rpc.fail')(
-        Handlers.prototype,
-        'fail',
-        Object.getOwnPropertyDescriptor(Handlers.prototype, 'fail'),
-      );
-      class App {}
-      Module({
-        imports: [
-          RabbitMQModule.forRoot({
-            uri,
-            queue,
-            exchange,
-            dlx,
-            dlq: `${queue}.errors`,
-            ...(retryCount === undefined ? {} : { retryCount }),
-            startupTimeoutMs: 5000,
-            timeoutMs: 2000,
-          }),
-        ],
-        controllers: [Handlers],
-      })(App);
-      const app = await NestFactory.create(App, {
-        logger: false,
-        abortOnError: false,
-      });
-      applications.push(app);
-      await app.init();
-      await startRabbitMQ(app);
-      return app.get(RabbitMQService);
+      echo(data) {
+        return { value: data.value };
+      }
+      fail() {
+        rpcFailures++;
+        throw new RpcException({ code: 'RPC_FAILURE' });
+      }
     }
-    try {
-      connection = await amqp.connect(uri);
-      channel = await connection.createChannel();
-      connection.on('error', () => {});
-      channel.on('error', () => {});
-      const a = await worker('a', true, 3);
-      await worker('b', true, 3);
-      await worker('rpc-only', false, 3);
-      const defaultRetry = await worker('default', true);
-
-      const failed = makeEvent({ alwaysFail: true });
-      await a.publishEvent(failed);
-      const failedA = await until(() =>
-        channel.get(`${queues[0]}.errors`, { noAck: true }),
+    Controller()(Handlers);
+    Payload()(Handlers.prototype, 'assigned', 0);
+    Ctx()(Handlers.prototype, 'assigned', 1);
+    if (eventHandler)
+      EventPattern('task.assigned')(
+        Handlers.prototype,
+        'assigned',
+        Object.getOwnPropertyDescriptor(Handlers.prototype, 'assigned'),
       );
-      const failedDefault = await until(() =>
-        channel.get(`${queues[3]}.errors`, { noAck: true }),
-      );
-      assert.equal(attempts.get(`a:${failed.id}`), 3);
-      assert.equal(attempts.get(`b:${failed.id}`), 1);
-      assert.equal(attempts.get(`default:${failed.id}`), 1);
-      assert.deepEqual(JSON.parse(failedA.content).data, failed);
-      assert.equal(failedA.properties.headers['x-retry-count'], 2);
-      assert.equal(failedA.properties.headers['x-origin-queue'], queues[0]);
-      assert.equal(failedDefault.properties.headers['x-retry-count'], 0);
-      assert.equal((await channel.checkQueue(queues[2])).messageCount, 0);
-      assert.equal(
-        await channel.get(`${queues[1]}.errors`, { noAck: true }),
-        false,
-      );
-
-      const recovered = makeEvent({ failUntil: 1 });
-      await a.publishEvent(recovered);
-      await until(() => attempts.get(`a:${recovered.id}`) === 2);
-      await until(() => attempts.get(`b:${recovered.id}`) === 1);
-      assert.equal(
-        await channel.get(`${queues[0]}.errors`, { noAck: true }),
-        false,
-      );
-
-      // Caller with old URI/queue-only config must not redeclare custom target arguments.
-      legacy = new RabbitMQService(
-        require('../src/lib/options').resolveRabbitMQOptions({
+    MessagePattern('rpc.echo')(
+      Handlers.prototype,
+      'echo',
+      Object.getOwnPropertyDescriptor(Handlers.prototype, 'echo'),
+    );
+    MessagePattern('rpc.fail')(
+      Handlers.prototype,
+      'fail',
+      Object.getOwnPropertyDescriptor(Handlers.prototype, 'fail'),
+    );
+    class App {}
+    Module({
+      imports: [
+        RabbitMQModule.forRoot({
           uri,
-          queue: `${tag}.legacy`,
+          queue,
+          exchange,
+          dlx,
+          dlq: `${queue}.errors`,
+          retryDelaysMs,
+          startupTimeoutMs: 5000,
           timeoutMs: 2000,
         }),
-      );
-      assert.deepEqual(
-        await legacy.send(queues[0], 'rpc.echo', { value: 'legacy-to-custom' }),
-        { value: 'legacy-to-custom' },
-      );
-      assert.deepEqual(
-        await a.send(queues[1], 'rpc.echo', { value: 'custom-to-custom' }),
-        { value: 'custom-to-custom' },
-      );
-      await assert.rejects(
-        legacy.send(queues[0], 'rpc.fail', {}),
-        (error) => error.code === 'RPC_FAILURE',
-      );
-      const rpcError = await until(() =>
-        channel.get(`${queues[0]}.errors`, { noAck: true }),
-      );
-      assert.equal(JSON.parse(rpcError.content).pattern, 'rpc.fail');
-      assert.equal(rpcFailures, 1); // retryCount=3 must not retry RPC.
+      ],
+      controllers: [Handlers],
+    })(App);
+    const app = await NestFactory.create(App, {
+      logger: false,
+      abortOnError: false,
+    });
+    applications.push(app);
+    await app.init();
+    await startRabbitMQ(app);
+    return app.get(RabbitMQService);
+  }
+  try {
+    connection = await amqp.connect(uri);
+    channel = await connection.createChannel();
+    connection.on('error', () => {});
+    channel.on('error', () => {});
+    const a = await worker('a', true);
+    await worker('b', true);
+    await worker('rpc-only', false);
+    const noRetry = await worker('none', true, []);
 
-      // RPC-only handlers are not topic subscriptions, and mandatory returns surface.
-      await assert.rejects(
-        a.publishEvent({ ...makeEvent(), type: 'rpc', action: 'echo' }),
-        /matching queue/,
-      );
-
-      const afterReturn = makeEvent();
-      await a.publishEvent(afterReturn);
-      await until(() => attempts.get(`b:${afterReturn.id}`) === 1);
-
-      // Raw wire messages on the topic exchange are validated before dispatch.
-      channel.publish(exchange, 'task.assigned', Buffer.from('malformed json'));
-      const malformed = await until(() =>
-        channel.get(`${queues[0]}.errors`, { noAck: true }),
-      );
-      assert.equal(malformed.content.toString(), 'malformed json');
-      assert.equal(
-        malformed.properties.headers['x-failure-reason'],
-        'invalid-event',
-      );
-      assert.equal(defaultRetry.options.retryCount, 0);
-    } finally {
-      await legacy?.onApplicationShutdown();
-      for (const app of applications.reverse()) await app.close();
-      if (channel) {
-        for (const queue of queues) {
-          await channel.deleteQueue(queue);
-          await channel.deleteQueue(`${queue}.errors`);
-        }
-        await channel.deleteExchange(exchange);
-        await channel.deleteExchange(dlx);
-        await channel.close();
-      }
-      await connection?.close();
+    const failed = makeEvent({ alwaysFail: true });
+    await a.publishEvent(failed);
+    const failedA = await until(() =>
+      channel.get(`${queues[0]}.errors`, { noAck: true }),
+    );
+    const failedDefault = await until(() =>
+      channel.get(`${queues[3]}.errors`, { noAck: true }),
+    );
+    assert.equal(attempts.get(`a:${failed.id}`), 4);
+    assert.equal(attempts.get(`b:${failed.id}`), 1);
+    assert.equal(attempts.get(`none:${failed.id}`), 1);
+    assert.deepEqual(JSON.parse(failedA.content).data, failed);
+    assert.equal(
+      failedA.properties.headers['x-failure-reason'],
+      'attempts-exhausted',
+    );
+    assert.equal(
+      failedA.properties.headers['x-original-routing-key'],
+      'task.assigned',
+    );
+    const safeError = JSON.parse(failedA.properties.headers['x-error']);
+    assert.deepEqual(Object.keys(safeError).sort(), [
+      'category',
+      'code',
+      'fingerprint',
+      'name',
+    ]);
+    assert.doesNotMatch(
+      failedA.properties.headers['x-error'],
+      /expected-event-failure/,
+    );
+    const times = deliveryTimes.get(`a:${failed.id}`);
+    for (let tier = 0; tier < 3; tier++)
+      assert.ok(times[tier + 1] - times[tier] >= [200, 400, 800][tier] - 30);
+    const received = deliveries.get(`a:${failed.id}`);
+    for (const [index, tier] of [200, 400, 800].entries()) {
+      const delivery = received[index + 1];
+      assert.equal(delivery.fields.exchange, '');
+      assert.equal(delivery.fields.routingKey, queues[0]);
+      assert.equal(delivery.properties.headers['x-retry-count'], index + 1);
+      assert.equal(delivery.properties.headers['x-original-routing-key'], 'task.assigned');
+      assert.ok(delivery.properties.headers['x-death'].some(death => death.queue === `${queues[0]}.retry.${tier}ms` && death.reason === 'expired'));
     }
-  },
-  45000,
-);
+    assert.equal(failedA.properties.headers['x-retry-count'], 3);
+    assert.equal(failedA.properties.headers['x-origin-queue'], queues[0]);
+    assert.equal(failedDefault.properties.headers['x-retry-count'], 0);
+    assert.equal((await channel.checkQueue(queues[2])).messageCount, 0);
+    assert.equal(
+      await channel.get(`${queues[1]}.errors`, { noAck: true }),
+      false,
+    );
+
+    const recovered = makeEvent({ failUntil: 2 });
+    await a.publishEvent(recovered);
+    await until(() => attempts.get(`a:${recovered.id}`) === 3);
+    await until(() => attempts.get(`b:${recovered.id}`) === 1);
+    assert.equal(
+      await channel.get(`${queues[0]}.errors`, { noAck: true }),
+      false,
+    );
+
+    for (const data of [
+      { nonRetryable: true },
+      { wrappedNonRetryable: true },
+      { wrappedError: true },
+      { errorWithNonRetryableCause: true },
+    ]) {
+      const terminal = makeEvent(data);
+      await a.publishEvent(terminal);
+      const dead = await until(() =>
+        channel.get(`${queues[0]}.errors`, { noAck: true }),
+      );
+      assert.equal(attempts.get(`a:${terminal.id}`), 1);
+      assert.equal(dead.properties.headers['x-retry-count'], 0);
+      assert.equal(
+        dead.properties.headers['x-failure-reason'],
+        'non-retryable',
+      );
+      assert.doesNotMatch(
+        dead.properties.headers['x-error'],
+        /private|password/,
+      );
+      assert.equal(isNonRetryableError(new NonRetryableError('test')), true);
+      assert.equal(dead.properties.headers['x-death'], undefined);
+    }
+
+    // Caller with old URI/queue-only config must not redeclare custom target arguments.
+    legacy = new RabbitMQService(
+      require('../src/lib/options').resolveRabbitMQOptions({
+        uri,
+        queue: `${tag}.legacy`,
+        timeoutMs: 2000,
+      }),
+    );
+    assert.deepEqual(
+      await legacy.send(queues[0], 'rpc.echo', { value: 'legacy-to-custom' }),
+      { value: 'legacy-to-custom' },
+    );
+    assert.deepEqual(
+      await a.send(queues[1], 'rpc.echo', { value: 'custom-to-custom' }),
+      { value: 'custom-to-custom' },
+    );
+    await assert.rejects(
+      legacy.send(queues[0], 'rpc.fail', {}),
+      (error) => error.code === 'RPC_FAILURE',
+    );
+    const rpcError = await until(() =>
+      channel.get(`${queues[0]}.errors`, { noAck: true }),
+    );
+    assert.equal(JSON.parse(rpcError.content).pattern, 'rpc.fail');
+    assert.equal(rpcFailures, 1); // TTL tiers must not retry RPC.
+
+    // RPC-only handlers are not topic subscriptions, and mandatory returns surface.
+    await assert.rejects(
+      a.publishEvent({ ...makeEvent(), type: 'rpc', action: 'echo' }),
+      /matching queue/,
+    );
+
+    const afterReturn = makeEvent();
+    await a.publishEvent(afterReturn);
+    await until(() => attempts.get(`b:${afterReturn.id}`) === 1);
+
+    // Raw wire messages on the topic exchange are validated before dispatch.
+    channel.publish(exchange, 'task.assigned', Buffer.from('malformed json'));
+    const malformed = await until(() =>
+      channel.get(`${queues[0]}.errors`, { noAck: true }),
+    );
+    assert.equal(malformed.content.toString(), 'malformed json');
+    assert.equal(
+      malformed.properties.headers['x-failure-reason'],
+      'invalid-event',
+    );
+    assert.deepEqual(noRetry.options.retryDelaysMs, []);
+    assert.equal(
+      typeof JSON.parse(malformed.properties.headers['x-error']).fingerprint,
+      'string',
+    );
+  } finally {
+    await legacy?.onApplicationShutdown();
+    for (const app of applications.reverse()) await app.close();
+    if (channel) {
+      for (const queue of queues) {
+        await channel.deleteQueue(queue);
+        await channel.deleteQueue(`${queue}.errors`);
+        for (const tier of [200, 400, 800])
+          await channel.deleteQueue(`${queue}.retry.${tier}ms`);
+      }
+      await channel.deleteExchange(exchange);
+      await channel.deleteExchange(dlx);
+      await channel.close();
+    }
+    await connection?.close();
+  }
+}, 45000);
 
 test(
   'non-mandatory publish succeeds without bound queues and delivers x-event-version header to wildcard observer',
@@ -552,4 +634,75 @@ test(
     }
   },
   30000,
+);
+
+test(
+  'quorum retry tier retains expired messages while destination queue is absent and delivers once recreated',
+  async () => {
+    const { declareTopology, queueOptions, retryQueueName } = require('../src/lib/topology');
+    const tag = `quorum-atlo-${randomUUID().slice(0, 8)}`;
+    const queue = `${tag}.main`;
+    const dlx = `${tag}.dlx`;
+    const dlq = `${tag}.dlq`;
+    const exchange = `${tag}.events`;
+    const retryQueue = retryQueueName(queue, 200);
+    let connection, channel;
+    try {
+      connection = await amqp.connect(uri);
+      channel = await connection.createConfirmChannel();
+      connection.on('error', () => {});
+      channel.on('error', () => {});
+
+      await declareTopology(channel, queue, {
+        dlx,
+        dlq,
+        exchange,
+        retryDelaysMs: [200],
+      });
+
+      // Delete destination queue completely so dead-letter routing has no route.
+      await channel.deleteQueue(queue);
+
+      channel.publish(
+        '',
+        retryQueue,
+        Buffer.from(JSON.stringify({ id: tag, source: 'quorum-atlo' })),
+        { persistent: true },
+      );
+      await channel.waitForConfirms();
+
+      // Wait well past the 200ms TTL while destination is absent: unsafe classic
+      // topology drops the message immediately; quorum at-least-once retains it.
+      await delay(700);
+
+      // Recreate destination queue: quorum at-least-once dead-letter worker
+      // redelivers the retained message once routable.
+      await channel.assertQueue(queue, queueOptions(queue, dlx));
+
+      const delivered = await until(
+        () => channel.get(queue, { noAck: true }),
+        10_000,
+      );
+      assert.deepEqual(JSON.parse(delivered.content.toString()), {
+        id: tag,
+        source: 'quorum-atlo',
+      });
+      assert.ok(
+        delivered.properties.headers['x-death'].some(
+          (death) => death.queue === retryQueue && death.reason === 'expired',
+        ),
+      );
+      assert.equal((await channel.checkQueue(retryQueue)).messageCount, 0);
+    } finally {
+      if (channel) {
+        await channel.deleteQueue(retryQueue).catch(() => undefined);
+        await channel.deleteQueue(queue).catch(() => undefined);
+        await channel.deleteQueue(dlq).catch(() => undefined);
+        await channel.deleteExchange(dlx).catch(() => undefined);
+        await channel.close().catch(() => undefined);
+      }
+      await connection?.close().catch(() => undefined);
+    }
+  },
+  20_000,
 );

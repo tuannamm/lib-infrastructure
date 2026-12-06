@@ -8,6 +8,16 @@ export {
   type IntegrationEventOptions,
 } from './lib/integration-event';
 export { EventPublishModule } from './lib/event-publish.module';
+export { EventConsumeModule } from './lib/event-consume.module';
+export { ConsumedEvent } from './lib/consumed-event';
+export {
+  type ConsumedEventMetadata,
+  type ConsumedEventOptions,
+} from './lib/consumed-event-metadata';
+export {
+  EventConsumeInterceptor,
+  EventConsumeRuntime,
+} from './lib/event-consume.interceptor';
 export { EventRegistry } from './lib/event-registry';
 export { OutboxEventPublisher } from './lib/outbox-publisher';
 export { OutboxRelayService } from './lib/outbox-relay';
@@ -16,11 +26,16 @@ export {
   EventValidationError,
 } from './lib/errors';
 export {
+  INBOX_COLLECTION,
+  INBOX_TTL_SECONDS,
   OUTBOX_COLLECTION,
   OUTBOX_TTL_SECONDS,
+  type ConsumedEnvelope,
+  type EventConsumeModuleOptions,
   type EventEnvelope,
   type EventPublishModuleOptions,
   type EventRelayOptions,
+  type InboxRecord,
   type OutboxRecord,
   type OutboxStatus,
 } from './lib/contracts';

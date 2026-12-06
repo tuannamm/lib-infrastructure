@@ -12,3 +12,8 @@ export {
 
 export { EVENT_VERSION_HEADER, type RmqEvent } from './lib/event';
 export { RabbitMQLogger, formatRabbitMQLog } from './lib/safe-logger';
+
+export {
+  NonRetryableError,
+  isNonRetryableError,
+} from './lib/non-retryable-error';

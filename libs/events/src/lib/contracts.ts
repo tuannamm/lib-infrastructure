@@ -3,9 +3,12 @@ import type { RmqEvent } from '@lib-infrastructure/rabbitmq';
 import type { OutboxLastError } from './safe-error';
 
 export const OUTBOX_COLLECTION = 'event_outbox';
+export const INBOX_COLLECTION = 'event_inbox';
 export const EVENT_PUBLISH_OPTIONS = Symbol('EVENT_PUBLISH_OPTIONS');
+export const EVENT_CONSUME_OPTIONS = Symbol('EVENT_CONSUME_OPTIONS');
 
 export const OUTBOX_TTL_SECONDS = 7 * 24 * 60 * 60;
+export const INBOX_TTL_SECONDS = 30 * 24 * 60 * 60;
 export const DEFAULT_EXCHANGE = 'pm.events';
 export const DEFAULT_RELAY_INTERVAL_MS = 500;
 export const DEFAULT_RELAY_BATCH_SIZE = 50;
@@ -15,6 +18,38 @@ export const DEFAULT_RELAY_BASE_BACKOFF_MS = 1_000;
 
 export interface EventEnvelope<TData = unknown> extends RmqEvent<TData> {
   version: number;
+}
+
+export interface ConsumedEnvelope<TData = unknown> {
+  readonly id: string;
+  readonly type: string;
+  readonly action: string;
+  readonly version: number;
+  readonly source: string;
+  readonly occurredAt: string;
+  readonly correlationId: string;
+  readonly causationId?: string;
+  readonly data: TData;
+}
+
+export interface InboxRecord {
+  _id: string;
+  consumer: string;
+  eventId: string;
+  routingKey: string;
+  version: number;
+  source: string;
+  processedAt: Date;
+}
+
+export interface EventConsumeModuleOptions {
+  inboxTtlSeconds?: number;
+  connectionName?: string;
+}
+
+export interface ResolvedEventConsumeOptions {
+  inboxTtlSeconds: number;
+  connectionName?: string;
 }
 
 export type OutboxStatus = 'pending' | 'published';
@@ -110,5 +145,20 @@ export function resolveEventPublishOptions(
         relay.baseBackoffMs ?? DEFAULT_RELAY_BASE_BACKOFF_MS,
       ),
     },
+  };
+}
+
+export function resolveEventConsumeOptions(
+  options: EventConsumeModuleOptions = {},
+): ResolvedEventConsumeOptions {
+  const ttl = options.inboxTtlSeconds ?? INBOX_TTL_SECONDS;
+  if (!Number.isSafeInteger(ttl) || ttl <= 0) {
+    throw new Error(
+      'EventConsumeModule inboxTtlSeconds must be a positive integer',
+    );
+  }
+  return {
+    inboxTtlSeconds: ttl,
+    connectionName: options.connectionName,
   };
 }

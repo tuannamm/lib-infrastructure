@@ -1,3 +1,4 @@
+import { retryQueueName } from './topology';
 import type { InjectionToken, ModuleMetadata } from '@nestjs/common';
 
 export interface RabbitMQOptions {
@@ -6,7 +7,7 @@ export interface RabbitMQOptions {
   exchange?: string;
   dlx?: string;
   dlq?: string;
-  retryCount?: number;
+  retryDelaysMs?: number[];
   prefetch?: number;
   startupTimeoutMs?: number;
   timeoutMs?: number;
@@ -77,14 +78,47 @@ export function resolveRabbitMQOptions(
   if (queue === dlq || exchange === dlx) {
     throw new Error('RabbitMQ queue/DLQ and exchange/DLX must be distinct');
   }
-  const retryValue = options.retryCount ?? env.RABBITMQ_RETRY_COUNT ?? 0;
   if (
-    (typeof retryValue !== 'number' && typeof retryValue !== 'string') ||
-    (typeof retryValue === 'string' && !/^\d+$/.test(retryValue)) ||
-    !Number.isSafeInteger(Number(retryValue)) ||
-    Number(retryValue) < 0
+    options.retryDelaysMs !== undefined &&
+    !Array.isArray(options.retryDelaysMs)
   ) {
-    throw new Error('RABBITMQ_RETRY_COUNT must be a nonnegative integer');
+    throw new Error(
+      'RABBITMQ_RETRY_DELAYS_MS option must be an array of positive integer milliseconds',
+    );
+  }
+  const retryValue =
+    options.retryDelaysMs ??
+    env.RABBITMQ_RETRY_DELAYS_MS ??
+    '5000,30000,120000';
+  let retryDelaysMs: number[];
+  if (Array.isArray(retryValue)) {
+    retryDelaysMs = Array.from(retryValue);
+  } else if (retryValue === 'none') {
+    retryDelaysMs = [];
+  } else if (
+    typeof retryValue === 'string' &&
+    /^\d+(,\d+)*$/.test(retryValue)
+  ) {
+    retryDelaysMs = retryValue.split(',').map(Number);
+  } else {
+    throw new Error(
+      'RABBITMQ_RETRY_DELAYS_MS must be comma-separated positive integer milliseconds or none',
+    );
+  }
+  if (
+    retryDelaysMs.some((delay) => !Number.isSafeInteger(delay) || delay <= 0)
+  ) {
+    throw new Error(
+      'RABBITMQ_RETRY_DELAYS_MS must contain positive safe integer milliseconds',
+    );
+  }
+  if (
+    exchange &&
+    retryDelaysMs.some(
+      (delay) => Buffer.byteLength(retryQueueName(queue, delay)) > 255,
+    )
+  ) {
+    throw new Error('RabbitMQ retry queue name exceeds 255 bytes');
   }
   return {
     uri: uri!,
@@ -92,7 +126,7 @@ export function resolveRabbitMQOptions(
     exchange,
     dlx,
     dlq,
-    retryCount: Number(retryValue),
+    retryDelaysMs,
     prefetch: positiveInteger('prefetch', options.prefetch ?? 10),
     startupTimeoutMs: positiveInteger(
       'startupTimeoutMs',

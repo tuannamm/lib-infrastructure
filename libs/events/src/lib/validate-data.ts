@@ -8,6 +8,7 @@ import {
   validateSync,
   type ValidationError,
 } from 'class-validator';
+import { NonRetryableError } from '@lib-infrastructure/rabbitmq';
 import { EventValidationError } from './errors';
 
 function collectErrorFields(errors: ValidationError[], prefix = ''): string[] {
@@ -70,4 +71,47 @@ export function validateEventData<TData extends object>(
 
   const plain = instanceToPlain(instance);
   return JSON.parse(JSON.stringify(plain)) as Record<string, unknown>;
+}
+
+/**
+ * Validates incoming event payload data against a consumer-owned DTO class.
+ * Strips extra publisher fields (`whitelist: true`) without forbidding them
+ * (`forbidNonWhitelisted: false`) and returns the validated DTO instance.
+ * Throws `NonRetryableError('invalid-data')` on validation failure.
+ */
+export function validateConsumedEventData<TData extends object>(
+  dtoClass: ClassConstructor<TData>,
+  data: unknown,
+): TData {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new NonRetryableError('invalid-data');
+  }
+
+  const instance = plainToInstance(dtoClass, data);
+  const metadata = getMetadataStorage().getTargetValidationMetadatas(
+    dtoClass,
+    '',
+    false,
+    false,
+  );
+  const hasValidators = metadata.length > 0;
+
+  const errors = validateSync(
+    instance as object,
+    hasValidators
+      ? {
+          whitelist: true,
+          forbidNonWhitelisted: false,
+          forbidUnknownValues: true,
+        }
+      : {
+          forbidUnknownValues: false,
+        },
+  );
+
+  if (errors.length > 0) {
+    throw new NonRetryableError('invalid-data');
+  }
+
+  return instance;
 }
