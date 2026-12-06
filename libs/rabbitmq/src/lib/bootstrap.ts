@@ -12,6 +12,7 @@ import { isNonRetryableError } from './non-retryable-error';
 import { EVENT_HEADER } from './event';
 import type { MicroserviceOptions } from '@nestjs/microservices';
 import { RabbitMQService } from './rabbitmq.service';
+import { RabbitMQConfigurationError } from './server';
 import { withDeadline } from './options';
 
 // Nest's default filter replaces ordinary Errors with a generic RPC response.
@@ -57,8 +58,11 @@ export async function startRabbitMQ(app: INestApplication): Promise<void> {
       rabbit.options.startupTimeoutMs,
       'startup',
     );
-  } catch {
+  } catch (error) {
     await app.close();
+    if (error instanceof RabbitMQConfigurationError) {
+      throw error;
+    }
     throw new Error(
       'RabbitMQ startup failed; check configuration and broker availability',
     );

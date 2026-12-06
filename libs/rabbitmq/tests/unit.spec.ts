@@ -291,6 +291,7 @@ const event = () => ({
   source: 'w-task',
   occurredAt: '2026-11-17T03:00:00.000Z',
   correlationId: 'flow-123',
+  actor: { type: 'system', id: 'w-task' },
   data: { taskId: 'task-456' },
 });
 
@@ -394,6 +395,39 @@ test('validates business envelope and generates a deterministic routing key', ()
     { ...event(), data: undefined },
   ]) {
     assert.throws(() => eventRoutingKey(invalid), /event/);
+  }
+
+  // actor validation (required); invalid optional activity is NOT rejected at transport layer
+  // so catch-all consumers (e.g. w-activity-log) can store malformed activity as undefined.
+  assert.equal(
+    eventRoutingKey({ ...event(), actor: { type: 'user', id: 'u-1' } }),
+    'task.assigned',
+  );
+  for (const optionalActivity of [
+    { target: { type: 'task', id: 't-1', label: 'Ship AL1' } },
+    {
+      target: { type: 'task', id: 't-1', label: 'a'.repeat(200) },
+      scope: { projectId: 'p-1', label: 'b'.repeat(200) },
+    },
+    null,
+    {},
+    { target: { type: 'task', id: 't-1', label: '' } },
+    { target: { type: 'task', id: 't-1', label: 'a'.repeat(201) } },
+  ]) {
+    assert.equal(
+      eventRoutingKey({ ...event(), activity: optionalActivity }),
+      'task.assigned',
+    );
+  }
+
+  for (const invalidActor of [
+    { ...event(), actor: undefined },
+    { ...event(), actor: null },
+    { ...event(), actor: { type: 'admin', id: 'u-1' } },
+    { ...event(), actor: { type: 'user', id: '' } },
+    { ...event(), actor: { type: 'system', id: '   ' } },
+  ]) {
+    assert.throws(() => eventRoutingKey(invalidActor), /event/);
   }
 });
 
@@ -885,4 +919,271 @@ test('EventPublisher disconnect and channel error paths log structured summaries
     baseProto.warn = origWarn;
     baseProto.error = origError;
   }
+});
+
+test('@AnyEvent() enforces at most one handler per service, does not auto-bind, respects exact handler priority, and preserves validation/retry/DLQ', async () => {
+  const { Controller, Module } = require('@nestjs/common');
+  const { NestFactory } = require('@nestjs/core');
+  const { EventPattern, MessagePattern, Payload } = require('@nestjs/microservices');
+  const { AnyEvent, startRabbitMQ } = require('../src');
+
+  // 1. Two @AnyEvent() handlers in the same service must fail at boot
+  class TwoAnyHandlers {
+    first() {}
+    second() {}
+  }
+  Controller()(TwoAnyHandlers);
+  AnyEvent()(
+    TwoAnyHandlers.prototype,
+    'first',
+    Object.getOwnPropertyDescriptor(TwoAnyHandlers.prototype, 'first'),
+  );
+  AnyEvent()(
+    TwoAnyHandlers.prototype,
+    'second',
+    Object.getOwnPropertyDescriptor(TwoAnyHandlers.prototype, 'second'),
+  );
+  class DupSameApp {}
+  Module({
+    imports: [RabbitMQModule.forRoot({ ...config(), exchange: 'pm.events' })],
+    controllers: [TwoAnyHandlers],
+  })(DupSameApp);
+  const dupApp1 = await NestFactory.create(DupSameApp, {
+    logger: false,
+    abortOnError: false,
+  });
+  dupApp1.get(RabbitMQService).server.listen = async (cb) => cb();
+  await dupApp1.init();
+  await assert.rejects(startRabbitMQ(dupApp1), /@AnyEvent/);
+
+  // 2. Two @AnyEvent() handlers across different controllers must also fail at boot
+  class AnyControllerA {
+    handle() {}
+  }
+  Controller()(AnyControllerA);
+  AnyEvent()(
+    AnyControllerA.prototype,
+    'handle',
+    Object.getOwnPropertyDescriptor(AnyControllerA.prototype, 'handle'),
+  );
+  class AnyControllerB {
+    handle() {}
+  }
+  Controller()(AnyControllerB);
+  AnyEvent()(
+    AnyControllerB.prototype,
+    'handle',
+    Object.getOwnPropertyDescriptor(AnyControllerB.prototype, 'handle'),
+  );
+  class DupCrossApp {}
+  Module({
+    imports: [RabbitMQModule.forRoot({ ...config(), exchange: 'pm.events' })],
+    controllers: [AnyControllerA, AnyControllerB],
+  })(DupCrossApp);
+  const dupApp2 = await NestFactory.create(DupCrossApp, {
+    logger: false,
+    abortOnError: false,
+  });
+  dupApp2.get(RabbitMQService).server.listen = async (cb) => cb();
+  await dupApp2.init();
+  await assert.rejects(startRabbitMQ(dupApp2), /@AnyEvent/);
+
+  // 3. Single @AnyEvent() + exact @EventPattern + RPC @MessagePattern:
+  //    - NO auto-binding for @AnyEvent()
+  //    - Exact @EventPattern wins over @AnyEvent()
+  //    - Valid unmatched exchange event routes to @AnyEvent() (not RPC, not DLQ)
+  //    - Invalid routing/envelope still goes to DLQ without invoking @AnyEvent()
+  //    - Retryable error -> retry tier; NonRetryableError -> DLQ immediately
+  const exactReceived = [];
+  const anyReceived = [];
+  const rpcReceived = [];
+  class MixedController {
+    onExact(env) {
+      exactReceived.push(env);
+    }
+    onAny(env) {
+      anyReceived.push(env);
+      if (env.data?.mode === 'retry') throw new Error('transient-any');
+      if (env.data?.mode === 'non-retryable')
+        throw new NonRetryableError('bad-any-payload');
+    }
+    onRpc(payload) {
+      rpcReceived.push(payload);
+      return { ok: true };
+    }
+  }
+  Controller()(MixedController);
+  EventPattern('task.assigned')(
+    MixedController.prototype,
+    'onExact',
+    Object.getOwnPropertyDescriptor(MixedController.prototype, 'onExact'),
+  );
+  Payload()(MixedController.prototype, 'onExact', 0);
+  AnyEvent()(
+    MixedController.prototype,
+    'onAny',
+    Object.getOwnPropertyDescriptor(MixedController.prototype, 'onAny'),
+  );
+  Payload()(MixedController.prototype, 'onAny', 0);
+  MessagePattern('order.created')(
+    MixedController.prototype,
+    'onRpc',
+    Object.getOwnPropertyDescriptor(MixedController.prototype, 'onRpc'),
+  );
+  Payload()(MixedController.prototype, 'onRpc', 0);
+
+  class MixedApp {}
+  Module({
+    imports: [
+      RabbitMQModule.forRoot({
+        ...config(),
+        exchange: 'pm.events',
+        retryDelaysMs: [5000, 30000, 120000],
+      }),
+    ],
+    controllers: [MixedController],
+  })(MixedApp);
+
+  const app = await NestFactory.create(MixedApp, {
+    logger: false,
+    abortOnError: false,
+  });
+  const rabbit = app.get(RabbitMQService);
+  rabbit.server.listen = async (cb) => cb();
+  const published = [];
+  rabbit.server.eventPublisher.publish = async (...args) =>
+    published.push(args);
+
+  try {
+    await app.init();
+    await startRabbitMQ(app);
+
+    // Only exact pattern is in eventPatterns (no binding for @AnyEvent)
+    assert.deepEqual([...rabbit.server.eventPatterns], ['task.assigned']);
+
+    const makeMsg = (routingKey, envelope, overrides = {}) => ({
+      content: Buffer.from(
+        JSON.stringify({
+          pattern: overrides.pattern ?? routingKey,
+          data: envelope,
+        }),
+      ),
+      fields: { exchange: 'pm.events', routingKey },
+      properties: {
+        messageId: envelope.id,
+        headers: overrides.headers ?? {},
+      },
+    });
+    const makeChannel = () => {
+      const acks = [];
+      return {
+        acks,
+        ack: () => acks.push('ack'),
+        nack: () => acks.push('nack'),
+        close: async () => acks.push('close'),
+      };
+    };
+
+    // Exact handler wins for task.assigned
+    const exactEnv = event();
+    const ch1 = makeChannel();
+    await rabbit.server.handleMessage(makeMsg('task.assigned', exactEnv), ch1);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(exactReceived.length, 1);
+    assert.equal(anyReceived.length, 0);
+    assert.deepEqual(ch1.acks, ['ack']);
+
+    // Unmatched exchange event order.created goes to @AnyEvent() (not RPC handler with same name)
+    const otherEnv = {
+      ...event(),
+      id: '11111111-1111-4111-8111-111111111111',
+      type: 'order',
+      action: 'created',
+      data: { orderId: 'o-1' },
+    };
+    const ch2 = makeChannel();
+    await rabbit.server.handleMessage(makeMsg('order.created', otherEnv), ch2);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(anyReceived.length, 1);
+    assert.deepEqual(anyReceived[0], otherEnv);
+    assert.equal(rpcReceived.length, 0);
+    assert.deepEqual(ch2.acks, ['ack']);
+
+    // Unmatched exchange event with invalid optional activity STILL reaches @AnyEvent() (not DLQ)
+    const badActivityEnv = {
+      ...otherEnv,
+      id: '44444444-4444-4444-8444-444444444444',
+      activity: { target: { type: 'order', id: 'o-2', label: '' } },
+      data: { raw: 'keep-me' },
+    };
+    const chBadAct = makeChannel();
+    await rabbit.server.handleMessage(
+      makeMsg('order.created', badActivityEnv),
+      chBadAct,
+    );
+    await new Promise((r) => setImmediate(r));
+    assert.equal(anyReceived.length, 2);
+    assert.deepEqual(anyReceived[1], badActivityEnv);
+    assert.deepEqual(chBadAct.acks, ['ack']);
+
+    // Routing key mismatch still goes to DLQ with invalid-event
+    const ch3 = makeChannel();
+    await rabbit.server.handleMessage(
+      makeMsg('wrong.key', otherEnv, { pattern: 'order.created' }),
+      ch3,
+    );
+    await new Promise((r) => setImmediate(r));
+    assert.equal(anyReceived.length, 2);
+    assert.equal(published.at(-1)[0], 'unit-test.dlx');
+    assert.equal(
+      published.at(-1)[3].headers['x-failure-reason'],
+      'invalid-event',
+    );
+    assert.deepEqual(ch3.acks, ['ack']);
+
+    // Retryable error from @AnyEvent() goes to first retry tier
+    const retryEnv = {
+      ...otherEnv,
+      id: '22222222-2222-4222-8222-222222222222',
+      data: { mode: 'retry' },
+    };
+    const ch4 = makeChannel();
+    await rabbit.server.handleMessage(makeMsg('order.created', retryEnv), ch4);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(published.at(-1)[0], '');
+    assert.equal(published.at(-1)[1], 'unit-test.retry.5s');
+    assert.equal(published.at(-1)[3].headers['x-retry-count'], 1);
+    assert.equal(
+      published.at(-1)[3].headers['x-original-routing-key'],
+      'order.created',
+    );
+    assert.deepEqual(ch4.acks, ['ack']);
+
+    // NonRetryableError from @AnyEvent() goes straight to DLQ
+    const nrEnv = {
+      ...otherEnv,
+      id: '33333333-3333-4333-8333-333333333333',
+      data: { mode: 'non-retryable' },
+    };
+    const ch5 = makeChannel();
+    await rabbit.server.handleMessage(makeMsg('order.created', nrEnv), ch5);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(published.at(-1)[0], 'unit-test.dlx');
+    assert.equal(
+      published.at(-1)[3].headers['x-failure-reason'],
+      'non-retryable',
+    );
+    assert.equal(published.at(-1)[3].headers['x-retry-count'], 0);
+    assert.deepEqual(ch5.acks, ['ack']);
+  } finally {
+    await app.close();
+  }
+
+  // 4. Without @AnyEvent(), unmatched valid exchange event still goes to DLQ
+  const noAny = eventFixture([5000, 30000, 120000]);
+  noAny.server.events.delete(noAny.message);
+  await noAny.server.handleMessage(noAny.message, noAny.channel);
+  assert.equal(noAny.calls[0][1], 'unit-test.dlx');
+  assert.equal(noAny.calls[0][4].headers['x-failure-reason'], 'invalid-event');
+  assert.deepEqual(noAny.calls[1], ['ack']);
 });

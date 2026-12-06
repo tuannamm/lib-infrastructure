@@ -5,7 +5,11 @@ import {
   type NestInterceptor,
 } from '@nestjs/common';
 import { ModuleRef } from '@nestjs/core';
-import { RequestContext } from '@lib-infrastructure/core';
+import {
+  isValidActivityBlock,
+  isValidEventActor,
+  RequestContext,
+} from '@lib-infrastructure/core';
 import {
   UnitOfWork,
   getDatabaseConnectionToken,
@@ -134,13 +138,36 @@ export class EventConsumeRuntime {
       typeof envelope.occurredAt !== 'string' ||
       !isNonEmptyString(envelope.correlationId) ||
       (envelope.causationId !== undefined &&
-        typeof envelope.causationId !== 'string')
+        typeof envelope.causationId !== 'string') ||
+      !isValidEventActor(envelope.actor) ||
+      (envelope.activity !== undefined &&
+        !isValidActivityBlock(envelope.activity))
     ) {
       throw new NonRetryableError('invalid-data');
     }
 
     // 2. Validate consumer-owned data class (whitelist strip, extra fields ignored).
     const validatedData = validateConsumedEventData(meta.data, envelope.data);
+
+    const actor = { type: envelope.actor.type, id: envelope.actor.id };
+    const activity =
+      envelope.activity !== undefined
+        ? {
+            target: {
+              type: envelope.activity.target.type,
+              id: envelope.activity.target.id,
+              label: envelope.activity.target.label,
+            },
+            ...(envelope.activity.scope !== undefined
+              ? {
+                  scope: {
+                    projectId: envelope.activity.scope.projectId,
+                    label: envelope.activity.scope.label,
+                  },
+                }
+              : {}),
+          }
+        : undefined;
 
     const consumedEnvelope: ConsumedEnvelope = {
       id: envelope.id,
@@ -153,6 +180,8 @@ export class EventConsumeRuntime {
       ...(envelope.causationId !== undefined
         ? { causationId: envelope.causationId }
         : {}),
+      actor,
+      ...(activity !== undefined ? { activity } : {}),
       data: validatedData,
     };
 
@@ -163,11 +192,12 @@ export class EventConsumeRuntime {
     const inboxCollection = this.resolveInboxCollection();
     const routingKey = `${meta.type}.${meta.action}`;
 
-    // 3. Propagate RequestContext (correlationId -> requestId, event.id -> causationId).
+    // 3. Propagate RequestContext (correlationId -> requestId, event.id -> causationId, actor -> actor).
     return RequestContext.run(
       {
         requestId: consumedEnvelope.correlationId,
         causationId: consumedEnvelope.id,
+        actor: consumedEnvelope.actor,
       },
       async () => {
         try {

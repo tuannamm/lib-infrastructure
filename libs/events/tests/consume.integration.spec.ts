@@ -112,6 +112,7 @@ function makeTaskCompletedEnvelope(
     source: 'w-resource-management',
     occurredAt: new Date().toISOString(),
     correlationId: `corr-${id}`,
+    actor: { type: 'user', id: 'user-consume-default' },
     data: {
       taskId: randomUUID(),
       projectId: randomUUID(),
@@ -448,6 +449,7 @@ describe('EventConsumeModule integration (real MongoDB replica set)', () => {
         const failedProjectId = randomUUID();
         const failedEnvelope = makeTaskCompletedEnvelope({
           correlationId: 'corr-rollback-1',
+          actor: { type: 'user', id: 'user-initiator-1' },
           data: { taskId: failedTaskId, projectId: failedProjectId },
         });
 
@@ -477,6 +479,7 @@ describe('EventConsumeModule integration (real MongoDB replica set)', () => {
         expect(observedContexts[1]).toEqual({
           requestId: 'corr-rollback-1',
           causationId: failedEnvelope.id,
+          actor: { type: 'user', id: 'user-initiator-1' },
         });
 
         expect(
@@ -495,6 +498,10 @@ describe('EventConsumeModule integration (real MongoDB replica set)', () => {
         expect(outboxRows[0].routingKey).toBe('project.progress_updated');
         expect(outboxRows[0].envelope.correlationId).toBe('corr-rollback-1');
         expect(outboxRows[0].envelope.causationId).toBe(failedEnvelope.id);
+        expect(outboxRows[0].envelope.actor).toEqual({
+          type: 'user',
+          id: 'user-initiator-1',
+        });
         expect(outboxRows[0].envelope.data).toEqual({
           projectId: failedProjectId,
           lastTaskId: failedTaskId,

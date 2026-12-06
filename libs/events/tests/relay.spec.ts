@@ -39,6 +39,7 @@ function makeDoc(overrides: Partial<FakeOutboxDoc> & { _id: string }): FakeOutbo
       source: overrides.source ?? 'w-relay-test',
       occurredAt: now.toISOString(),
       correlationId: overrides._id,
+      actor: { type: 'system', id: overrides.source ?? 'w-relay-test' },
       data: { seq: overrides._id },
     },
     status: 'pending',

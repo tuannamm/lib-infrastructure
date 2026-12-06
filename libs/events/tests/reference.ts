@@ -505,6 +505,7 @@ export function createReferenceAdapter(
             ...(reqCtx?.causationId !== undefined
               ? { causationId: reqCtx.causationId }
               : {}),
+            actor: { type: 'system', id: effectiveSource },
             data: clonePlain(rawData),
           };
           const record: OutboxRecord = {

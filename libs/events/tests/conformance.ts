@@ -398,6 +398,7 @@ export function registerEventPublishConformance(
           source: 'other-service',
           occurredAt: now.toISOString(),
           correlationId: foreignId,
+          actor: { type: 'system', id: 'other-service' },
           data: makeTaskCompletedData(),
         },
         status: 'pending',

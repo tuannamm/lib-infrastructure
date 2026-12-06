@@ -639,6 +639,7 @@ describe('Event consume E2E integration (C3: Outbox + RabbitMQ TTL/DLQ + Mongo r
           source: publisherService,
           occurredAt: s1Event.occurredAt,
           correlationId: 'corr-s1',
+          actor: { type: 'system', id: publisherService },
           data: {
             taskId: s1TaskId,
             projectId: s1ProjectId,
@@ -683,6 +684,7 @@ describe('Event consume E2E integration (C3: Outbox + RabbitMQ TTL/DLQ + Mongo r
           source: publisherService,
           occurredAt: new Date().toISOString(),
           correlationId: `corr-${s2EventId}`,
+          actor: { type: 'system', id: publisherService },
           data: { taskId: s2TaskId, projectId: s2ProjectId },
         };
         await Promise.all([
@@ -729,6 +731,7 @@ describe('Event consume E2E integration (C3: Outbox + RabbitMQ TTL/DLQ + Mongo r
             source: publisherService,
             occurredAt: new Date().toISOString(),
             correlationId: `corr-${s3EventId}`,
+            actor: { type: 'system', id: publisherService },
             data: { taskId: s3TaskId, projectId: s3ProjectId },
           },
           { exchange },
@@ -767,6 +770,7 @@ describe('Event consume E2E integration (C3: Outbox + RabbitMQ TTL/DLQ + Mongo r
             source: publisherService,
             occurredAt: new Date().toISOString(),
             correlationId: `corr-${s4EventId}`,
+            actor: { type: 'system', id: publisherService },
             data: { taskId: s4TaskId, projectId: s4ProjectId },
           },
           { exchange },
@@ -814,6 +818,7 @@ describe('Event consume E2E integration (C3: Outbox + RabbitMQ TTL/DLQ + Mongo r
             source: publisherService,
             occurredAt: new Date().toISOString(),
             correlationId: `corr-${s5BadDataId}`,
+            actor: { type: 'system', id: publisherService },
             data: { taskId: 'not-a-uuid', projectId: randomUUID() },
           },
           { exchange },
@@ -854,6 +859,7 @@ describe('Event consume E2E integration (C3: Outbox + RabbitMQ TTL/DLQ + Mongo r
             source: publisherService,
             occurredAt: new Date().toISOString(),
             correlationId: `corr-${s5BadVersionId}`,
+            actor: { type: 'system', id: publisherService },
             data: { taskId: randomUUID(), projectId: randomUUID() },
           },
           { exchange },
@@ -882,6 +888,7 @@ describe('Event consume E2E integration (C3: Outbox + RabbitMQ TTL/DLQ + Mongo r
             source: publisherService,
             occurredAt: new Date().toISOString(),
             correlationId: `corr-${s5HandlerNrId}`,
+            actor: { type: 'system', id: publisherService },
             data: {
               taskId: s5HandlerNrTaskId,
               projectId: s5HandlerNrProjectId,
@@ -926,6 +933,7 @@ describe('Event consume E2E integration (C3: Outbox + RabbitMQ TTL/DLQ + Mongo r
             source: publisherService,
             occurredAt: new Date().toISOString(),
             correlationId: `corr-${s5CauseId}`,
+            actor: { type: 'system', id: publisherService },
             data: {
               taskId: s5CauseTaskId,
               projectId: s5CauseProjectId,
@@ -956,24 +964,29 @@ describe('Event consume E2E integration (C3: Outbox + RabbitMQ TTL/DLQ + Mongo r
 
         // ===================================================================
         // Scenario 7: Handler publishes follow-up event via EventBus + Outbox
-        // -> relayed event has causationId === originalEvent.id & same correlationId.
+        // -> relayed event has causationId === originalEvent.id, same
+        // correlationId, AND preserves original actor.
         // ===================================================================
         const s7TaskId = randomUUID();
         const s7ProjectId = randomUUID();
+        const s7Actor = { type: 'user' as const, id: 'user-chain-7' };
         behaviorByTaskId.set(s7TaskId, { publishFollowUp: true });
         let s7Event!: TaskCompletedEvent;
         process.env.SERVICE_NAME = publisherService;
-        await RequestContext.run({ requestId: 'corr-chain-7' }, async () => {
-          await pubUow.run(async () => {
-            s7Event = new TaskCompletedEvent({
-              taskId: s7TaskId,
-              projectId: s7ProjectId,
-              completedBy: 'bob',
-              completedAt: '2026-12-06T12:05:00.000Z',
+        await RequestContext.run(
+          { requestId: 'corr-chain-7', actor: s7Actor },
+          async () => {
+            await pubUow.run(async () => {
+              s7Event = new TaskCompletedEvent({
+                taskId: s7TaskId,
+                projectId: s7ProjectId,
+                completedBy: 'bob',
+                completedAt: '2026-12-06T12:05:00.000Z',
+              });
+              pubEventBus.publish(s7Event);
             });
-            pubEventBus.publish(s7Event);
-          });
-        });
+          },
+        );
 
         const followUpMsg = await until(
           () => amqpChannel!.get(followUpObserverQueue, { noAck: true }),
@@ -983,6 +996,7 @@ describe('Event consume E2E integration (C3: Outbox + RabbitMQ TTL/DLQ + Mongo r
         const followUpPacket = JSON.parse(followUpMsg.content.toString());
         expect(followUpPacket.data.correlationId).toBe('corr-chain-7');
         expect(followUpPacket.data.causationId).toBe(s7Event.id);
+        expect(followUpPacket.data.actor).toEqual(s7Actor);
         expect(followUpPacket.data.data).toEqual({
           projectId: s7ProjectId,
           taskId: s7TaskId,

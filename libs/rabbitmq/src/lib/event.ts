@@ -1,3 +1,11 @@
+import {
+  isValidEventActor,
+  type ActivityBlock,
+  type EventActor,
+} from '@lib-infrastructure/core';
+
+export type { ActivityBlock, EventActor };
+
 /** Business envelope; retry/delivery state belongs in AMQP headers. */
 export interface RmqEvent<T = unknown> {
   id: string;
@@ -8,6 +16,8 @@ export interface RmqEvent<T = unknown> {
   occurredAt: string;
   correlationId: string;
   causationId?: string;
+  actor: EventActor;
+  activity?: ActivityBlock;
   data: T;
 }
 
@@ -48,6 +58,7 @@ export function eventRoutingKey(value: unknown): string {
       event.occurredAt,
     ) ||
     !Number.isFinite(Date.parse(event.occurredAt)) ||
+    !isValidEventActor(event.actor) ||
     !Object.hasOwn(event, 'data') ||
     event.data === undefined
   ) {

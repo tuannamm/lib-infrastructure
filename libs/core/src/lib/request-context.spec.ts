@@ -93,12 +93,59 @@ describe('RequestContext', () => {
   });
 
   it('does not allow caller object mutations to alter the stored context', () => {
-    const input: { requestId?: string; causationId?: string } = {
+    const input: {
+      requestId?: string;
+      causationId?: string;
+      actor?: { type: 'user' | 'system'; id: string };
+    } = {
       requestId: 'req-immutable',
+      actor: { type: 'user', id: 'user-1' },
     };
     RequestContext.run(input, () => {
       input.requestId = 'mutated';
-      expect(RequestContext.current()).toEqual({ requestId: 'req-immutable' });
+      input.actor!.id = 'mutated-user';
+      const current = RequestContext.current();
+      expect(current).toEqual({
+        requestId: 'req-immutable',
+        actor: { type: 'user', id: 'user-1' },
+      });
+      expect(Object.isFrozen(current)).toBe(true);
+      expect(Object.isFrozen(current?.actor)).toBe(true);
     });
+  });
+
+  it('propagates actor through nested and concurrent async runs and restores outer actor', async () => {
+    const results = await Promise.all([
+      RequestContext.run(
+        { requestId: 'r-1', actor: { type: 'user', id: 'u-1' } },
+        async () => {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          const outer = RequestContext.current();
+          const inner = RequestContext.run(
+            { requestId: 'r-1-sub', actor: { type: 'system', id: 'w-jobs' } },
+            () => RequestContext.current(),
+          );
+          return { outer, inner, restored: RequestContext.current() };
+        },
+      ),
+      RequestContext.run(
+        { requestId: 'r-2', actor: { type: 'system', id: 'w-sync' } },
+        async () => {
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          return RequestContext.current();
+        },
+      ),
+    ]);
+
+    expect(results[0]).toEqual({
+      outer: { requestId: 'r-1', actor: { type: 'user', id: 'u-1' } },
+      inner: { requestId: 'r-1-sub', actor: { type: 'system', id: 'w-jobs' } },
+      restored: { requestId: 'r-1', actor: { type: 'user', id: 'u-1' } },
+    });
+    expect(results[1]).toEqual({
+      requestId: 'r-2',
+      actor: { type: 'system', id: 'w-sync' },
+    });
+    expect(RequestContext.current()).toBeUndefined();
   });
 });

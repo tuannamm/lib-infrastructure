@@ -64,6 +64,49 @@ test('GatewayRequestContextInterceptor sets RequestContext for RPC calls and ign
       }),
     );
     assert.equal(seen?.requestId, undefined);
+    assert.equal(seen?.actor, undefined);
+  }
+
+  const seenWithUser = await firstValueFrom(
+    interceptor.intercept(
+      rpcCtx({
+        requestId: 'req-user-1',
+        user: { sub: 'kc-user-42', iss: 'https://kc.local', permissions: ['read'] },
+      }),
+      { handle: () => of(RequestContext.current()) },
+    ),
+  );
+  assert.deepEqual(seenWithUser, {
+    requestId: 'req-user-1',
+    actor: { type: 'user', id: 'kc-user-42' },
+  });
+
+  const seenUserOnly = await firstValueFrom(
+    interceptor.intercept(
+      rpcCtx({ user: { sub: 'kc-user-99', iss: 'https://kc.local' } }),
+      { handle: () => of(RequestContext.current()) },
+    ),
+  );
+  assert.deepEqual(seenUserOnly, {
+    actor: { type: 'user', id: 'kc-user-99' },
+  });
+
+  for (const badUser of [
+    undefined,
+    null,
+    'user-string',
+    {},
+    { sub: '' },
+    { sub: '   ' },
+    { sub: 123 },
+  ]) {
+    const seen = await firstValueFrom(
+      interceptor.intercept(
+        rpcCtx({ requestId: 'req-bad-user', user: badUser }),
+        { handle: () => of(RequestContext.current()) },
+      ),
+    );
+    assert.deepEqual(seen, { requestId: 'req-bad-user' });
   }
 
   const httpSeen = await firstValueFrom(
@@ -101,6 +144,8 @@ test('GatewayRpcModule wires RequestContext for every @MessagePattern handler (p
         value: input.value,
         before: before?.requestId ?? null,
         after: after?.requestId ?? null,
+        beforeActor: before?.actor ?? null,
+        afterActor: after?.actor ?? null,
       };
     }
 
@@ -157,18 +202,26 @@ test('GatewayRpcModule wires RequestContext for every @MessagePattern handler (p
 
   try {
     const [slow, fast] = await Promise.all([
-      send('ctx.payload', { value: 'slow', requestId: 'req-slow' }),
+      send('ctx.payload', {
+        value: 'slow',
+        requestId: 'req-slow',
+        user: { sub: 'user-slow', iss: 'https://kc.local' },
+      }),
       send('ctx.payload', { value: 'fast', requestId: 'req-fast' }),
     ]);
     assert.deepEqual(slow, {
       value: 'slow',
       before: 'req-slow',
       after: 'req-slow',
+      beforeActor: { type: 'user', id: 'user-slow' },
+      afterActor: { type: 'user', id: 'user-slow' },
     });
     assert.deepEqual(fast, {
       value: 'fast',
       before: 'req-fast',
       after: 'req-fast',
+      beforeActor: null,
+      afterActor: null,
     });
 
     assert.deepEqual(await send('ctx.empty', { requestId: 'req-empty' }), {

@@ -279,6 +279,7 @@ describe('OutboxEventPublisher (CQRS IEventPublisher)', () => {
         occurredAt: (eventDuringTx as BaseEvent).occurredAt,
         correlationId: 'req-42',
         causationId,
+        actor: { type: 'system', id: 'w-resource-management' },
         data: { taskId: 't-9', projectId: 'p-9' },
       });
 
@@ -502,6 +503,167 @@ describe('OutboxEventPublisher (CQRS IEventPublisher)', () => {
       expect(collection.docs).toHaveLength(0);
     } finally {
       await realApp.close();
+    }
+  });
+
+  it('carries actor and validated activity block in outbox envelope and throws EventValidationError on invalid activity', async () => {
+    class ActivityTaskData {
+      @IsString()
+      taskId!: string;
+
+      @IsString()
+      taskTitle!: string;
+
+      @IsString()
+      projectId!: string;
+
+      @IsString()
+      projectName!: string;
+    }
+
+    @IntegrationEvent({
+      type: 'task',
+      action: 'completed',
+      version: 1,
+      data: ActivityTaskData,
+      activity: (d) => ({
+        target: { type: 'task', id: d.taskId, label: d.taskTitle },
+        ...(d.projectId === '__no_scope__'
+          ? {}
+          : { scope: { projectId: d.projectId, label: d.projectName } }),
+      }),
+    })
+    class ActivityTaskCompletedEvent extends BaseEvent<ActivityTaskData> {}
+
+    @IntegrationEvent({
+      type: 'task',
+      action: 'broken_activity',
+      version: 1,
+      data: ActivityTaskData,
+      activity: () => {
+        throw new Error('extractor-boom');
+      },
+    })
+    class BrokenActivityEvent extends BaseEvent<ActivityTaskData> {}
+
+    const collection = new InMemoryOutboxCollection();
+    const uow = new FakeUnitOfWork();
+
+    @Module({
+      imports: [
+        CqrsModule.forRoot(),
+        EventPublishModule.forRoot({ exchange: 'pm.events' }),
+        EventPublishModule.forFeature([
+          ActivityTaskCompletedEvent,
+          BrokenActivityEvent,
+        ]),
+      ],
+      providers: [
+        {
+          provide: getDatabaseConnectionToken(),
+          useValue: createFakeConnection(collection),
+        },
+        { provide: UnitOfWork, useValue: uow },
+      ],
+    })
+    class ActivityApp {}
+
+    const app = await NestFactory.create(ActivityApp, {
+      logger: false,
+      abortOnError: false,
+    });
+    await app.init();
+    const eventBus = app.get(EventBus);
+
+    try {
+      // 1. Valid user actor + activity with scope
+      await RequestContext.run(
+        { requestId: 'req-act-1', actor: { type: 'user', id: 'user-55' } },
+        async () => {
+          await uow.run(async () => {
+            eventBus.publish(
+              new ActivityTaskCompletedEvent({
+                taskId: 't-1',
+                taskTitle: 'A'.repeat(200),
+                projectId: 'p-1',
+                projectName: 'B'.repeat(200),
+              }),
+            );
+          });
+        },
+      );
+      expect(collection.docs).toHaveLength(1);
+      expect(collection.docs[0].envelope.actor).toEqual({
+        type: 'user',
+        id: 'user-55',
+      });
+      expect(collection.docs[0].envelope.activity).toEqual({
+        target: { type: 'task', id: 't-1', label: 'A'.repeat(200) },
+        scope: { projectId: 'p-1', label: 'B'.repeat(200) },
+      });
+
+      // 2. Valid activity without scope + system actor fallback
+      await uow.run(async () => {
+        eventBus.publish(
+          new ActivityTaskCompletedEvent({
+            taskId: 't-2',
+            taskTitle: 'Global',
+            projectId: '__no_scope__',
+            projectName: '',
+          }),
+        );
+      });
+      expect(collection.docs).toHaveLength(2);
+      expect(collection.docs[1].envelope.actor).toEqual({
+        type: 'system',
+        id: 'w-resource-management',
+      });
+      expect(collection.docs[1].envelope.activity).toEqual({
+        target: { type: 'task', id: 't-2', label: 'Global' },
+      });
+      expect(Object.hasOwn(collection.docs[1].envelope.activity!, 'scope')).toBe(
+        false,
+      );
+
+      // 3. Invalid activity fields throw EventValidationError on publish and write nothing
+      const invalidCases = [
+        { taskId: '', taskTitle: 'ok', projectId: 'p-1', projectName: 'Proj' },
+        { taskId: 't-1', taskTitle: '   ', projectId: 'p-1', projectName: 'Proj' },
+        {
+          taskId: 't-1',
+          taskTitle: 'x'.repeat(201),
+          projectId: 'p-1',
+          projectName: 'Proj',
+        },
+        { taskId: 't-1', taskTitle: 'ok', projectId: ' ', projectName: 'Proj' },
+        { taskId: 't-1', taskTitle: 'ok', projectId: 'p-1', projectName: '' },
+        {
+          taskId: 't-1',
+          taskTitle: 'ok',
+          projectId: 'p-1',
+          projectName: 'y'.repeat(201),
+        },
+      ];
+      await uow.run(async () => {
+        for (const bad of invalidCases) {
+          expect(() =>
+            eventBus.publish(new ActivityTaskCompletedEvent(bad)),
+          ).toThrow(EventValidationError);
+        }
+        expect(() =>
+          eventBus.publish(
+            new BrokenActivityEvent({
+              taskId: 't-1',
+              taskTitle: 'ok',
+              projectId: 'p-1',
+              projectName: 'Proj',
+            }),
+          ),
+        ).toThrow(EventValidationError);
+      });
+      expect(collection.docs).toHaveLength(2);
+    } finally {
+      await app.close();
     }
   });
 });

@@ -6,6 +6,8 @@ import {
   IntegrationEvent,
   routingKeyOf,
   resetDecoratedIntegrationEvents,
+  type ActivityBlock,
+  type EventActor,
 } from '../src';
 
 const UUID_V4 =
@@ -53,10 +55,15 @@ describe('BaseEvent & @IntegrationEvent & routingKeyOf', () => {
     expect(event.occurredAt).toMatch(ISO_UTC_MS);
     expect(event.correlationId).toBe(event.id);
     expect(event.causationId).toBeUndefined();
+    expect(event.actor).toEqual({
+      type: 'system',
+      id: 'w-resource-management',
+    });
+    expect(event.activity).toBeUndefined();
     expect(event.data).toEqual({ taskId: 'task-1' });
   });
 
-  it('inherits correlationId and causationId from RequestContext when active', () => {
+  it('inherits correlationId, causationId, and actor from RequestContext when active', () => {
     @IntegrationEvent({
       type: 'time_entry',
       action: 'submitted_for_review',
@@ -66,13 +73,61 @@ describe('BaseEvent & @IntegrationEvent & routingKeyOf', () => {
     class TimeEntrySubmittedEvent extends BaseEvent<SampleData> {}
 
     const causation = '11111111-1111-4111-8111-111111111111';
+    const userActor: EventActor = { type: 'user', id: 'user-sub-77' };
     const event = RequestContext.run(
-      { requestId: 'req-abc-123', causationId: causation },
+      { requestId: 'req-abc-123', causationId: causation, actor: userActor },
       () => new TimeEntrySubmittedEvent({ taskId: 'task-2' }),
     );
 
     expect(event.correlationId).toBe('req-abc-123');
     expect(event.causationId).toBe(causation);
+    expect(event.actor).toEqual({ type: 'user', id: 'user-sub-77' });
+  });
+
+  it('evaluates @IntegrationEvent activity extractor in BaseEvent constructor (with and without scope)', () => {
+    class RichTaskData {
+      @IsString()
+      taskId!: string;
+      @IsString()
+      taskTitle!: string;
+      @IsString()
+      projectId?: string;
+      @IsString()
+      projectName?: string;
+    }
+
+    @IntegrationEvent({
+      type: 'task',
+      action: 'completed',
+      version: 1,
+      data: RichTaskData,
+      activity: (data): ActivityBlock => ({
+        target: { type: 'task', id: data.taskId, label: data.taskTitle },
+        ...(data.projectId && data.projectName
+          ? { scope: { projectId: data.projectId, label: data.projectName } }
+          : {}),
+      }),
+    })
+    class ScopedTaskEvent extends BaseEvent<RichTaskData> {}
+
+    const withScope = new ScopedTaskEvent({
+      taskId: 't-1',
+      taskTitle: 'Build feed',
+      projectId: 'p-1',
+      projectName: 'Core',
+    });
+    expect(withScope.activity).toEqual({
+      target: { type: 'task', id: 't-1', label: 'Build feed' },
+      scope: { projectId: 'p-1', label: 'Core' },
+    });
+
+    const withoutScope = new ScopedTaskEvent({
+      taskId: 't-2',
+      taskTitle: 'Global task',
+    });
+    expect(withoutScope.activity).toEqual({
+      target: { type: 'task', id: 't-2', label: 'Global task' },
+    });
   });
 
   it('falls back to event id when RequestContext has blank requestId', () => {

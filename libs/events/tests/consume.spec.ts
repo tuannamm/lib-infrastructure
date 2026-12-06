@@ -202,6 +202,7 @@ function makeEnvelope(
     source: 'w-resource-management',
     occurredAt: new Date().toISOString(),
     correlationId: `corr-${id}`,
+    actor: { type: 'user', id: 'user-default' },
     data: {
       taskId: randomUUID(),
       projectId: randomUUID(),
@@ -783,6 +784,11 @@ describe('EventConsumeModule & @ConsumedEvent (unit)', () => {
         const taskId = randomUUID();
         const projectId = randomUUID();
         const raw = makeEnvelope({
+          actor: { type: 'user', id: 'user-orig-1' },
+          activity: {
+            target: { type: 'task', id: taskId, label: 'Close ticket' },
+            scope: { projectId, label: 'Alpha' },
+          },
           data: {
             taskId,
             projectId,
@@ -799,6 +805,7 @@ describe('EventConsumeModule & @ConsumedEvent (unit)', () => {
         expect(call.ctx).toEqual({
           requestId: raw.correlationId,
           causationId: raw.id,
+          actor: { type: 'user', id: 'user-orig-1' },
         });
         expect(call.event.id).toBe(raw.id);
         expect(call.event.type).toBe('task');
@@ -806,6 +813,11 @@ describe('EventConsumeModule & @ConsumedEvent (unit)', () => {
         expect(call.event.version).toBe(1);
         expect(call.event.source).toBe('w-resource-management');
         expect(call.event.correlationId).toBe(raw.correlationId);
+        expect(call.event.actor).toEqual({ type: 'user', id: 'user-orig-1' });
+        expect(call.event.activity).toEqual({
+          target: { type: 'task', id: taskId, label: 'Close ticket' },
+          scope: { projectId, label: 'Alpha' },
+        });
         expect(call.event.data).toBeInstanceOf(TaskCompletedData);
         expect(call.event.data.taskId).toBe(taskId);
         expect(call.event.data.projectId).toBe(projectId);
@@ -862,8 +874,19 @@ describe('EventConsumeModule & @ConsumedEvent (unit)', () => {
           data: { taskId: 'not-a-uuid', projectId: randomUUID() },
         });
         const nonObject = makeEnvelope({ data: null });
+        const missingActor = makeEnvelope({ actor: undefined });
+        const badActor = makeEnvelope({ actor: { type: 'bot', id: 'b-1' } });
+        const badActivity = makeEnvelope({
+          activity: { target: { type: 'task', id: 't-1', label: '' } },
+        });
 
-        for (const bad of [badUuid, nonObject]) {
+        for (const bad of [
+          badUuid,
+          nonObject,
+          missingActor,
+          badActor,
+          badActivity,
+        ]) {
           let caught: unknown;
           try {
             await server.dispatchEvent('task.completed', bad);

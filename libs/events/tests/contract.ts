@@ -1,3 +1,5 @@
+import type { ActivityBlock, EventActor } from '@lib-infrastructure/core';
+
 export interface EventEnvelope<TData = object> {
   id: string;
   type: string;
@@ -7,6 +9,8 @@ export interface EventEnvelope<TData = object> {
   occurredAt: string;
   correlationId: string;
   causationId?: string;
+  actor: EventActor;
+  activity?: ActivityBlock;
   data: TData;
 }
 

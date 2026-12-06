@@ -1,6 +1,7 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { ModuleRef } from '@nestjs/core';
 import type { IEvent, IEventPublisher } from '@nestjs/cqrs';
+import { isValidEventActor } from '@lib-infrastructure/core';
 import {
   UnitOfWork,
   getDatabaseConnectionToken,
@@ -12,17 +13,19 @@ import { BaseEvent } from './base-event';
 import {
   EVENT_PUBLISH_OPTIONS,
   OUTBOX_COLLECTION,
+  type ActivityBlock,
+  type EventActor,
   type EventEnvelope,
   type OutboxRecord,
   type ResolvedEventPublishOptions,
 } from './contracts';
-import { EventOutsideTransactionError } from './errors';
+import { EventOutsideTransactionError, EventValidationError } from './errors';
 import { EventRegistry } from './event-registry';
 import {
   getIntegrationEventMetadata,
   type IntegrationEventMetadata,
 } from './integration-event';
-import { validateEventData } from './validate-data';
+import { validateActivityBlock, validateEventData } from './validate-data';
 
 /**
  * Custom CQRS IEventPublisher installed by EventPublishModule.
@@ -110,11 +113,27 @@ export class OutboxEventPublisher implements IEventPublisher<IEvent> {
       throw new EventOutsideTransactionError(event.constructor?.name);
     }
 
-    const validatedData = validateEventData(
-      event.constructor?.name || `${meta.type}.${meta.action}`,
-      meta.data,
-      event.data,
-    );
+    const eventName = event.constructor?.name || `${meta.type}.${meta.action}`;
+    const validatedData = validateEventData(eventName, meta.data, event.data);
+
+    let actor: EventActor;
+    const rawActor: unknown = event.actor;
+    if (isValidEventActor(rawActor)) {
+      actor = { type: rawActor.type, id: rawActor.id };
+    } else if (
+      rawActor &&
+      typeof rawActor === 'object' &&
+      (rawActor as { type?: unknown }).type === 'system'
+    ) {
+      actor = { type: 'system', id: this.registry.source };
+    } else {
+      throw new EventValidationError(eventName, ['actor']);
+    }
+
+    let activity: ActivityBlock | undefined;
+    if (meta.activity !== undefined || event.activity !== undefined) {
+      activity = validateActivityBlock(eventName, event.activity);
+    }
 
     const envelope: EventEnvelope = {
       id: event.id,
@@ -127,6 +146,8 @@ export class OutboxEventPublisher implements IEventPublisher<IEvent> {
       ...(event.causationId !== undefined
         ? { causationId: event.causationId }
         : {}),
+      actor,
+      ...(activity !== undefined ? { activity } : {}),
       data: validatedData,
     };
 

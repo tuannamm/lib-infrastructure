@@ -8,6 +8,10 @@ import {
   validateSync,
   type ValidationError,
 } from 'class-validator';
+import {
+  findActivityBlockIssues,
+  type ActivityBlock,
+} from '@lib-infrastructure/core';
 import { NonRetryableError } from '@lib-infrastructure/rabbitmq';
 import { EventValidationError } from './errors';
 
@@ -71,6 +75,32 @@ export function validateEventData<TData extends object>(
 
   const plain = instanceToPlain(instance);
   return JSON.parse(JSON.stringify(plain)) as Record<string, unknown>;
+}
+
+export function validateActivityBlock(
+  eventName: string,
+  activity: unknown,
+): ActivityBlock {
+  const issues = findActivityBlockIssues(activity);
+  if (issues.length > 0) {
+    throw new EventValidationError(eventName, issues);
+  }
+  const valid = activity as ActivityBlock;
+  return {
+    target: {
+      type: valid.target.type,
+      id: valid.target.id,
+      label: valid.target.label,
+    },
+    ...(valid.scope !== undefined
+      ? {
+          scope: {
+            projectId: valid.scope.projectId,
+            label: valid.scope.label,
+          },
+        }
+      : {}),
+  };
 }
 
 /**

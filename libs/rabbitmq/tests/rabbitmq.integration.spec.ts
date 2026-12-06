@@ -16,7 +16,7 @@ const {
 } = require('@nestjs/microservices');
 const { firstValueFrom } = require('rxjs');
 const amqp = require('amqplib');
-const { RabbitMQModule, RabbitMQService, startRabbitMQ, NonRetryableError, isNonRetryableError } = require('../src');
+const { RabbitMQModule, RabbitMQService, startRabbitMQ, NonRetryableError, isNonRetryableError, AnyEvent } = require('../src');
 import { execFileSync } from 'node:child_process';
 
 let uri: string;
@@ -304,6 +304,7 @@ test('topic TTL tiers, safe exhaustion, real Nest non-retryable handling, custom
     source: 'w-task',
     occurredAt: new Date().toISOString(),
     correlationId: randomUUID(),
+    actor: { type: 'system', id: 'w-task' },
     data,
   });
   async function worker(name, eventHandler, retryDelaysMs = [200, 400, 800]) {
@@ -585,6 +586,7 @@ test(
           source: 'w-resource-management',
           occurredAt: new Date().toISOString(),
           correlationId: randomUUID(),
+          actor: { type: 'system', id: 'w-resource-management' },
           data: { taskId: 't-unbound' },
         },
         { mandatory: false },
@@ -603,6 +605,7 @@ test(
         source: 'w-resource-management',
         occurredAt: new Date().toISOString(),
         correlationId: 'req-version-check',
+        actor: { type: 'user', id: 'user-version-check' },
         data: { taskId: 't-versioned' },
       };
       await service.publishEvent(versioned, {
@@ -705,4 +708,201 @@ test(
     }
   },
   20_000,
+);
+
+test(
+  '@AnyEvent() catch-all receives manually bound extra keys, exact handler still wins, and errors use retry tiers and DLQ',
+  async () => {
+    const tag = `any-event-${randomUUID().slice(0, 8)}`;
+    const exchange = `${tag}.events`;
+    const queue = `${tag}.consumer`;
+    const dlx = `${tag}.dlx`;
+    const dlq = `${tag}.dlq`;
+    const retryDelaysMs = [200, 400];
+    const exactReceived = [];
+    const anyReceived = [];
+    const anyAttempts = new Map();
+    const anyDeliveries = new Map();
+
+    class CatchAllHandlers {
+      onExact(envelope) {
+        exactReceived.push(envelope);
+      }
+      onAny(envelope, context) {
+        const count = (anyAttempts.get(envelope.id) ?? 0) + 1;
+        anyAttempts.set(envelope.id, count);
+        anyDeliveries.set(envelope.id, [
+          ...(anyDeliveries.get(envelope.id) ?? []),
+          context.getMessage(),
+        ]);
+        if (envelope.data?.failUntil && count <= envelope.data.failUntil) {
+          throw new Error(`transient-catch-all-${count}`);
+        }
+        if (envelope.data?.alwaysFail) {
+          throw new Error('permanent-catch-all-failure');
+        }
+        if (envelope.data?.nonRetryable) {
+          throw new NonRetryableError('catch-all-non-retryable');
+        }
+        anyReceived.push(envelope);
+      }
+    }
+    Controller()(CatchAllHandlers);
+    EventPattern('task.assigned')(
+      CatchAllHandlers.prototype,
+      'onExact',
+      Object.getOwnPropertyDescriptor(CatchAllHandlers.prototype, 'onExact'),
+    );
+    Payload()(CatchAllHandlers.prototype, 'onExact', 0);
+    AnyEvent()(
+      CatchAllHandlers.prototype,
+      'onAny',
+      Object.getOwnPropertyDescriptor(CatchAllHandlers.prototype, 'onAny'),
+    );
+    Payload()(CatchAllHandlers.prototype, 'onAny', 0);
+    Ctx()(CatchAllHandlers.prototype, 'onAny', 1);
+
+    class CatchAllApp {}
+    Module({
+      imports: [
+        RabbitMQModule.forRoot({
+          uri,
+          queue,
+          exchange,
+          dlx,
+          dlq,
+          retryDelaysMs,
+          startupTimeoutMs: 5000,
+          timeoutMs: 2000,
+        }),
+      ],
+      controllers: [CatchAllHandlers],
+    })(CatchAllApp);
+
+    let connection, channel, app;
+    try {
+      connection = await amqp.connect(uri);
+      channel = await connection.createChannel();
+      connection.on('error', () => {});
+      channel.on('error', () => {});
+
+      app = await NestFactory.create(CatchAllApp, {
+        logger: false,
+        abortOnError: false,
+      });
+      await app.init();
+      await startRabbitMQ(app);
+      const rabbit = app.get(RabbitMQService);
+
+      const makeEvt = (type, action, data = {}, extra = {}) => ({
+        id: randomUUID(),
+        type,
+        action,
+        version: 1,
+        source: 'w-producer',
+        occurredAt: new Date().toISOString(),
+        correlationId: randomUUID(),
+        actor: { type: 'user', id: 'user-42' },
+        data,
+        ...extra,
+      });
+
+      // 1. No auto-binding for @AnyEvent(): unbound extra key fails mandatory publish
+      await assert.rejects(
+        rabbit.publishEvent(makeEvt('project', 'archived', { id: 'p-0' })),
+        /matching queue/,
+      );
+
+      // 2. Manual bindQueue of an extra routing key -> reaches catch-all
+      await channel.bindQueue(queue, exchange, 'project.archived');
+      const archived = makeEvt(
+        'project',
+        'archived',
+        { projectId: 'p-1' },
+        {
+          activity: {
+            target: { type: 'project', id: 'p-1', label: 'Apollo' },
+          },
+        },
+      );
+      await rabbit.publishEvent(archived);
+      await until(() => anyReceived.some((e) => e.id === archived.id));
+      assert.deepEqual(
+        anyReceived.find((e) => e.id === archived.id),
+        archived,
+      );
+
+      // 3. Exact handler still wins over @AnyEvent()
+      const assigned = makeEvt('task', 'assigned', { taskId: 't-1' });
+      await rabbit.publishEvent(assigned);
+      await until(() => exactReceived.some((e) => e.id === assigned.id));
+      assert.equal(
+        anyReceived.some((e) => e.id === assigned.id),
+        false,
+      );
+
+      // 4. Catch-all transient error -> retry tiers (200ms, 400ms) -> succeeds on 3rd attempt
+      const recovering = makeEvt('project', 'archived', { failUntil: 2 });
+      await rabbit.publishEvent(recovering);
+      await until(() => anyReceived.some((e) => e.id === recovering.id), 10_000);
+      assert.equal(anyAttempts.get(recovering.id), 3);
+      const retryMsgs = anyDeliveries.get(recovering.id);
+      assert.equal(retryMsgs[1].properties.headers['x-retry-count'], 1);
+      assert.equal(
+        retryMsgs[1].properties.headers['x-original-routing-key'],
+        'project.archived',
+      );
+      assert.equal(retryMsgs[2].properties.headers['x-retry-count'], 2);
+
+      // 5. Catch-all persistent error -> exhausts retry tiers -> DLQ
+      const exhausted = makeEvt('project', 'archived', { alwaysFail: true });
+      await rabbit.publishEvent(exhausted);
+      const deadExhausted = await until(
+        () => channel.get(dlq, { noAck: true }),
+        10_000,
+      );
+      assert.equal(anyAttempts.get(exhausted.id), 3);
+      assert.equal(
+        deadExhausted.properties.headers['x-failure-reason'],
+        'attempts-exhausted',
+      );
+      assert.equal(deadExhausted.properties.headers['x-retry-count'], 2);
+      assert.equal(
+        deadExhausted.properties.headers['x-original-routing-key'],
+        'project.archived',
+      );
+
+      // 6. Catch-all NonRetryableError -> immediate DLQ without retry
+      const nonRetryable = makeEvt('project', 'archived', {
+        nonRetryable: true,
+      });
+      await rabbit.publishEvent(nonRetryable);
+      const deadNr = await until(
+        () => channel.get(dlq, { noAck: true }),
+        10_000,
+      );
+      assert.equal(anyAttempts.get(nonRetryable.id), 1);
+      assert.equal(
+        deadNr.properties.headers['x-failure-reason'],
+        'non-retryable',
+      );
+      assert.equal(deadNr.properties.headers['x-retry-count'], 0);
+    } finally {
+      await app?.close();
+      if (channel) {
+        await channel.deleteQueue(queue).catch(() => undefined);
+        await channel.deleteQueue(dlq).catch(() => undefined);
+        for (const delayMs of retryDelaysMs) {
+          await channel
+            .deleteQueue(`${queue}.retry.${delayMs}ms`)
+            .catch(() => undefined);
+        }
+        await channel.deleteExchange(dlx).catch(() => undefined);
+        await channel.deleteExchange(exchange).catch(() => undefined);
+        await channel.close().catch(() => undefined);
+      }
+      await connection?.close().catch(() => undefined);
+    }
+  },
+  30_000,
 );

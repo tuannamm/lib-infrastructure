@@ -2,9 +2,11 @@ import { toSafeErrorSummary } from '@lib-infrastructure/core';
 import { isNonRetryableError } from './non-retryable-error';
 import { randomUUID } from 'node:crypto';
 import {
+  Server,
   ServerRMQ,
   RmqContext,
   type MessageHandler,
+  type ReadPacket,
 } from '@nestjs/microservices';
 import type { Channel, ConsumeMessage } from 'amqplib';
 import {
@@ -27,6 +29,14 @@ import type { ResolvedRabbitMQOptions } from './options';
 import { withDeadline } from './options';
 import { declareTopology, queueOptions, retryQueueName } from './topology';
 import { RabbitMQLogger } from './safe-logger';
+import { ANY_EVENT_EXTRA, ANY_EVENT_PATTERN } from './any-event';
+
+export class RabbitMQConfigurationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'RabbitMQConfigurationError';
+  }
+}
 
 /** Native RMQ transport with topology, settlement and draining owned by the lib. */
 export class RabbitMQServer extends ServerRMQ {
@@ -41,6 +51,7 @@ export class RabbitMQServer extends ServerRMQ {
   private readonly consumerTag = `rabbitmq-${randomUUID()}`;
   private listening?: Promise<void>;
   private readonly eventPatterns = new Set<string>();
+  private anyEventHandler?: MessageHandler;
   private readonly events = new WeakMap<
     object,
     { count: number; key: string }
@@ -113,38 +124,8 @@ export class RabbitMQServer extends ServerRMQ {
     });
   }
 
-  override addHandler(
-    pattern: unknown,
-    callback: MessageHandler,
-    isEventHandler = false,
-    extras?: Record<string, any>,
-  ): void {
-    if (isEventHandler && this.config.exchange) {
-      if (
-        typeof pattern !== 'string' ||
-        !/^[a-z][a-z0-9_-]*\.[a-z][a-z0-9_-]*$/.test(pattern) ||
-        Buffer.byteLength(pattern) > 255
-      ) {
-        throw new Error(
-          'RabbitMQ event handlers require an exact type.action pattern',
-        );
-      }
-      if (this.getHandlerByPattern(pattern))
-        throw new Error('Duplicate RabbitMQ event handler pattern');
-      this.eventPatterns.add(pattern);
-    } else if (
-      this.config.exchange &&
-      typeof pattern === 'string' &&
-      this.eventPatterns.has(pattern)
-    ) {
-      throw new Error(
-        'RabbitMQ RPC and event handlers must use distinct patterns',
-      );
-    }
-    const wrapped: MessageHandler = async (
-      data: unknown,
-      context: RmqContext,
-    ) =>
+  private wrapHandler(callback: MessageHandler): MessageHandler {
+    return async (data: unknown, context: RmqContext) =>
       defer(() => {
         this.active++;
         return defer(() => Promise.resolve(callback(data, context))).pipe(
@@ -167,8 +148,82 @@ export class RabbitMQServer extends ServerRMQ {
           }),
         );
       });
+  }
+
+  override addHandler(
+    pattern: unknown,
+    callback: MessageHandler,
+    isEventHandler = false,
+    extras?: Record<string, any>,
+  ): void {
+    const isAnyEvent = Boolean(extras?.[ANY_EVENT_EXTRA]);
+    if (isAnyEvent) {
+      if (!isEventHandler || pattern !== ANY_EVENT_PATTERN) {
+        throw new RabbitMQConfigurationError(
+          '@AnyEvent() cannot be combined with @EventPattern() or @MessagePattern()',
+        );
+      }
+      if (this.anyEventHandler) {
+        throw new RabbitMQConfigurationError(
+          'Duplicate @AnyEvent() handler: at most one catch-all event handler is allowed per service',
+        );
+      }
+      const wrapped = this.wrapHandler(callback);
+      wrapped.isEventHandler = true;
+      wrapped.extras = extras;
+      this.anyEventHandler = wrapped;
+      return;
+    }
+    if (isEventHandler && this.config.exchange) {
+      if (
+        typeof pattern !== 'string' ||
+        !/^[a-z][a-z0-9_-]*\.[a-z][a-z0-9_-]*$/.test(pattern) ||
+        Buffer.byteLength(pattern) > 255
+      ) {
+        throw new RabbitMQConfigurationError(
+          'RabbitMQ event handlers require an exact type.action pattern',
+        );
+      }
+      if (this.getHandlerByPattern(pattern))
+        throw new RabbitMQConfigurationError(
+          'Duplicate RabbitMQ event handler pattern',
+        );
+      this.eventPatterns.add(pattern);
+    } else if (
+      this.config.exchange &&
+      typeof pattern === 'string' &&
+      this.eventPatterns.has(pattern)
+    ) {
+      throw new RabbitMQConfigurationError(
+        'RabbitMQ RPC and event handlers must use distinct patterns',
+      );
+    }
     // Wrap the full Nest handler pipeline, including guards, pipes and filters.
-    super.addHandler(pattern, wrapped, isEventHandler, extras);
+    super.addHandler(pattern, this.wrapHandler(callback), isEventHandler, extras);
+  }
+
+  override async handleEvent(
+    pattern: string,
+    packet: ReadPacket,
+    context: RmqContext,
+  ): Promise<any> {
+    const message = context.getMessage() as object;
+    if (this.events.has(message)) {
+      const exactHandler = this.eventPatterns.has(pattern)
+        ? this.getHandlerByPattern(pattern)
+        : null;
+      const handler = exactHandler ?? this.anyEventHandler ?? null;
+      if (handler) {
+        return Server.prototype.handleEvent.call(
+          this,
+          pattern,
+          packet,
+          context,
+          handler,
+        );
+      }
+    }
+    return super.handleEvent(pattern, packet, context);
   }
 
   override async handleMessage(message: any, channel: Channel): Promise<void> {
@@ -203,7 +258,7 @@ export class RabbitMQServer extends ServerRMQ {
           ? message.fields.routingKey
           : headers[ORIGINAL_KEY_HEADER]) !== key ||
         packet.pattern !== key ||
-        !this.eventPatterns.has(key)
+        (!this.eventPatterns.has(key) && !this.anyEventHandler)
       ) {
         throw new Error('Invalid event routing or retry metadata');
       }

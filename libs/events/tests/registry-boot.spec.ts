@@ -233,4 +233,27 @@ describe('EventPublishModule registry & boot validation', () => {
 
     await expect(bootApp(NotBaseEventApp)).rejects.toThrow(/BaseEvent/i);
   });
+
+  it('fails at NestFactory.create when @IntegrationEvent activity option is not a function', async () => {
+    @IntegrationEvent({
+      type: 'task',
+      action: 'bad_activity',
+      version: 1,
+      data: DummyData,
+      activity: 'not-a-function' as any,
+    })
+    class BadActivityMetaEvent extends BaseEvent<DummyData> {}
+
+    @Module({
+      imports: [
+        CqrsModule.forRoot(),
+        EventPublishModule.forRoot(),
+        EventPublishModule.forFeature([BadActivityMetaEvent]),
+      ],
+      providers: baseProviders(),
+    })
+    class BadActivityMetaApp {}
+
+    await expect(bootApp(BadActivityMetaApp)).rejects.toThrow(/activity/i);
+  });
 });

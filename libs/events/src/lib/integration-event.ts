@@ -1,4 +1,5 @@
 import type { ClassConstructor } from 'class-transformer';
+import type { ActivityBlock, EventActor } from '@lib-infrastructure/core';
 
 export const INTEGRATION_EVENT_METADATA = Symbol('lib:integration-event');
 export const EVENT_NAME_PATTERN = /^[a-z][a-z0-9_]*$/;
@@ -8,6 +9,7 @@ export interface IntegrationEventOptions<TData extends object = object> {
   action: string;
   version: number;
   data: ClassConstructor<TData>;
+  activity?: (data: TData) => ActivityBlock;
 }
 
 export interface IntegrationEventMetadata<TData extends object = object> {
@@ -15,6 +17,7 @@ export interface IntegrationEventMetadata<TData extends object = object> {
   readonly action: string;
   readonly version: number;
   readonly data: ClassConstructor<TData>;
+  readonly activity?: (data: TData) => ActivityBlock;
 }
 
 export type IntegrationEventClass<TData = any> = abstract new (
@@ -28,6 +31,8 @@ export type IntegrationEventClass<TData = any> = abstract new (
   readonly occurredAt: string;
   readonly correlationId: string;
   readonly causationId?: string;
+  readonly actor: EventActor;
+  readonly activity?: ActivityBlock;
   readonly data: TData;
 };
 
@@ -44,9 +49,9 @@ export function IntegrationEvent<TData extends object>(
 
 export function getIntegrationEventMetadata(
   target: Function,
-): IntegrationEventMetadata | undefined {
+): IntegrationEventMetadata<any> | undefined {
   return Reflect.getMetadata(INTEGRATION_EVENT_METADATA, target) as
-    | IntegrationEventMetadata
+    | IntegrationEventMetadata<any>
     | undefined;
 }
 
@@ -110,6 +115,11 @@ export function validateIntegrationEventMetadata(
   if (typeof meta.data !== 'function' || !meta.data.prototype) {
     issues.push(
       `Invalid event data class on ${className} (must be a concrete class constructor)`,
+    );
+  }
+  if (meta.activity !== undefined && typeof meta.activity !== 'function') {
+    issues.push(
+      `Invalid event activity extractor on ${className} (must be a function)`,
     );
   }
   if (!(target.prototype instanceof baseEventClass)) {
