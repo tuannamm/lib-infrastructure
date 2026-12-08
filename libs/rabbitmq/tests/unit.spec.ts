@@ -752,6 +752,73 @@ test('validates optional event version and rejects non-positive or non-integer v
   }
 });
 
+test('eventRoutingKey accepts both valid and malformed optional approval blocks (no transport-level approval validation)', () => {
+  assert.equal(
+    eventRoutingKey({
+      ...event(),
+      approval: {
+        intent: 'request',
+        subject: { type: 'timesheet', id: 'ts-1', label: 'Week 49' },
+        approvers: [],
+      },
+    }),
+    'task.assigned',
+  );
+  assert.equal(
+    eventRoutingKey({
+      ...event(),
+      approval: {
+        intent: 'request',
+        subject: { type: 'timesheet', id: 'ts-1', label: 'Week 49' },
+        scope: { projectId: 'p-1', label: 'Apollo' },
+        approvers: ['pm-1', 'pm-2'],
+      },
+    }),
+    'task.assigned',
+  );
+  assert.equal(
+    eventRoutingKey({
+      ...event(),
+      approval: {
+        intent: 'reassign',
+        scope: { projectId: 'p-1', label: 'Apollo' },
+        approvers: ['pm-2'],
+      },
+    }),
+    'task.assigned',
+  );
+
+  for (const badApproval of [
+    null,
+    'request',
+    { intent: 'unknown', approvers: [] },
+    {
+      intent: 'request',
+      subject: { type: 'timesheet', id: 'ts-1', label: '' },
+      approvers: [],
+    },
+    {
+      intent: 'request',
+      subject: { type: 'timesheet', id: 'ts-1', label: 'ok' },
+      approvers: ['pm-1', 'pm-1'],
+    },
+    {
+      intent: 'request',
+      subject: { type: 'timesheet', id: 'ts-1', label: 'ok' },
+      approvers: Array.from({ length: 51 }, (_, i) => `u-${i}`),
+    },
+    {
+      intent: 'reassign',
+      approvers: ['pm-1'],
+    },
+  ]) {
+    assert.equal(
+      eventRoutingKey({ ...event(), approval: badApproval }),
+      'task.assigned',
+    );
+  }
+});
+
 test('publishEvent sets x-event-version header and supports non-mandatory mode and exchange override', async () => {
   const service = new RabbitMQService({ ...config(), exchange: 'pm.events' });
   const calls = [];
@@ -1126,6 +1193,68 @@ test('@AnyEvent() enforces at most one handler per service, does not auto-bind, 
     assert.deepEqual(anyReceived[1], badActivityEnv);
     assert.deepEqual(chBadAct.acks, ['ack']);
 
+    // Valid approval block (request and reassign) reaches @AnyEvent()
+    const validApprovalEnv = {
+      ...otherEnv,
+      id: '55555555-5555-4555-8555-555555555555',
+      approval: {
+        intent: 'request',
+        subject: { type: 'timesheet', id: 'ts-1', label: 'Week 49' },
+        scope: { projectId: 'p-1', label: 'Apollo' },
+        approvers: ['pm-1'],
+      },
+      data: { raw: 'with-approval' },
+    };
+    const chValidApproval = makeChannel();
+    await rabbit.server.handleMessage(
+      makeMsg('order.created', validApprovalEnv),
+      chValidApproval,
+    );
+    await new Promise((r) => setImmediate(r));
+    assert.equal(anyReceived.length, 3);
+    assert.deepEqual(anyReceived[2], validApprovalEnv);
+    assert.deepEqual(chValidApproval.acks, ['ack']);
+
+    // Unmatched exchange event with invalid optional approval STILL reaches @AnyEvent() (not DLQ), consistent with activity
+    const badApprovalEnv = {
+      ...otherEnv,
+      id: '66666666-6666-4666-8666-666666666666',
+      approval: {
+        intent: 'reassign',
+        approvers: ['pm-1'],
+      },
+      data: { raw: 'bad-approval' },
+    };
+    const chBadApproval = makeChannel();
+    await rabbit.server.handleMessage(
+      makeMsg('order.created', badApprovalEnv),
+      chBadApproval,
+    );
+    await new Promise((r) => setImmediate(r));
+    assert.equal(anyReceived.length, 4);
+    assert.deepEqual(anyReceived[3], badApprovalEnv);
+    assert.deepEqual(chBadApproval.acks, ['ack']);
+
+    // Exact @EventPattern handler STILL receives events with invalid optional approval
+    const exactBadApprovalEnv = {
+      ...exactEnv,
+      id: '77777777-7777-4777-8777-777777777777',
+      approval: {
+        intent: 'reassign',
+        approvers: ['pm-1'],
+      },
+    };
+    const chExactBadApproval = makeChannel();
+    await rabbit.server.handleMessage(
+      makeMsg('task.assigned', exactBadApprovalEnv),
+      chExactBadApproval,
+    );
+    await new Promise((r) => setImmediate(r));
+    assert.equal(exactReceived.length, 2);
+    assert.deepEqual(exactReceived[1], exactBadApprovalEnv);
+    assert.equal(anyReceived.length, 4);
+    assert.deepEqual(chExactBadApproval.acks, ['ack']);
+
     // Routing key mismatch still goes to DLQ with invalid-event
     const ch3 = makeChannel();
     await rabbit.server.handleMessage(
@@ -1133,7 +1262,7 @@ test('@AnyEvent() enforces at most one handler per service, does not auto-bind, 
       ch3,
     );
     await new Promise((r) => setImmediate(r));
-    assert.equal(anyReceived.length, 2);
+    assert.equal(anyReceived.length, 4);
     assert.equal(published.at(-1)[0], 'unit-test.dlx');
     assert.equal(
       published.at(-1)[3].headers['x-failure-reason'],

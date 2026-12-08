@@ -7,6 +7,7 @@ import {
   routingKeyOf,
   resetDecoratedIntegrationEvents,
   type ActivityBlock,
+  type ApprovalBlock,
   type EventActor,
 } from '../src';
 
@@ -60,6 +61,7 @@ describe('BaseEvent & @IntegrationEvent & routingKeyOf', () => {
       id: 'w-resource-management',
     });
     expect(event.activity).toBeUndefined();
+    expect(event.approval).toBeUndefined();
     expect(event.data).toEqual({ taskId: 'task-1' });
   });
 
@@ -128,6 +130,115 @@ describe('BaseEvent & @IntegrationEvent & routingKeyOf', () => {
     expect(withoutScope.activity).toEqual({
       target: { type: 'task', id: 't-2', label: 'Global task' },
     });
+  });
+
+  it('evaluates @IntegrationEvent approval extractor in BaseEvent constructor (request, reassign, with activity, and throwing extractor)', () => {
+    class ApprovalEventData {
+      @IsString()
+      id!: string;
+      @IsString()
+      label!: string;
+      @IsString()
+      projectId?: string;
+      @IsString()
+      projectName?: string;
+      approvers!: string[];
+    }
+
+    @IntegrationEvent({
+      type: 'timesheet',
+      action: 'submitted',
+      version: 1,
+      data: ApprovalEventData,
+      activity: (d): ActivityBlock => ({
+        target: { type: 'timesheet', id: d.id, label: d.label },
+        ...(d.projectId && d.projectName
+          ? { scope: { projectId: d.projectId, label: d.projectName } }
+          : {}),
+      }),
+      approval: (d): ApprovalBlock => ({
+        intent: 'request',
+        subject: { type: 'timesheet', id: d.id, label: d.label },
+        ...(d.projectId && d.projectName
+          ? { scope: { projectId: d.projectId, label: d.projectName } }
+          : {}),
+        approvers: d.approvers,
+      }),
+    })
+    class TimesheetSubmittedEvent extends BaseEvent<ApprovalEventData> {}
+
+    @IntegrationEvent({
+      type: 'project',
+      action: 'manager_changed',
+      version: 1,
+      data: ApprovalEventData,
+      approval: (d): ApprovalBlock => ({
+        intent: 'reassign',
+        scope: { projectId: d.projectId!, label: d.projectName! },
+        approvers: d.approvers,
+      }),
+    })
+    class ProjectManagerChangedEvent extends BaseEvent<ApprovalEventData> {}
+
+    @IntegrationEvent({
+      type: 'timesheet',
+      action: 'broken_approval',
+      version: 1,
+      data: ApprovalEventData,
+      approval: () => {
+        throw new Error('boom');
+      },
+    })
+    class BrokenApprovalEvent extends BaseEvent<ApprovalEventData> {}
+
+    const reqWithScope = new TimesheetSubmittedEvent({
+      id: 'ts-1',
+      label: 'Week 49',
+      projectId: 'p-1',
+      projectName: 'Apollo',
+      approvers: ['pm-1'],
+    });
+    expect(reqWithScope.activity).toEqual({
+      target: { type: 'timesheet', id: 'ts-1', label: 'Week 49' },
+      scope: { projectId: 'p-1', label: 'Apollo' },
+    });
+    expect(reqWithScope.approval).toEqual({
+      intent: 'request',
+      subject: { type: 'timesheet', id: 'ts-1', label: 'Week 49' },
+      scope: { projectId: 'p-1', label: 'Apollo' },
+      approvers: ['pm-1'],
+    });
+
+    const reqWithoutScope = new TimesheetSubmittedEvent({
+      id: 'ts-2',
+      label: 'Week 50',
+      approvers: [],
+    });
+    expect(reqWithoutScope.approval).toEqual({
+      intent: 'request',
+      subject: { type: 'timesheet', id: 'ts-2', label: 'Week 50' },
+      approvers: [],
+    });
+
+    const reassign = new ProjectManagerChangedEvent({
+      id: 'p-1',
+      label: 'Apollo',
+      projectId: 'p-1',
+      projectName: 'Apollo',
+      approvers: ['pm-2'],
+    });
+    expect(reassign.approval).toEqual({
+      intent: 'reassign',
+      scope: { projectId: 'p-1', label: 'Apollo' },
+      approvers: ['pm-2'],
+    });
+
+    const broken = new BrokenApprovalEvent({
+      id: 'ts-3',
+      label: 'Week 51',
+      approvers: ['pm-1'],
+    });
+    expect(broken.approval).toBeUndefined();
   });
 
   it('falls back to event id when RequestContext has blank requestId', () => {

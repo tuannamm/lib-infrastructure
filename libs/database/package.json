@@ -13,6 +13,7 @@
     },
     "./testing": {
       "types": "./testing/mongo-replica-set.d.ts",
+      "@org/source": "./testing/mongo-replica-set.cjs",
       "default": "./testing/mongo-replica-set.cjs"
     }
   },

@@ -1,9 +1,13 @@
 import type { Types } from 'mongoose';
-import type { ActivityBlock, EventActor } from '@lib-infrastructure/core';
+import type {
+  ActivityBlock,
+  ApprovalBlock,
+  EventActor,
+} from '@lib-infrastructure/core';
 import type { RmqEvent } from '@lib-infrastructure/rabbitmq';
 import type { OutboxLastError } from './safe-error';
 
-export type { ActivityBlock, EventActor };
+export type { ActivityBlock, ApprovalBlock, EventActor };
 
 export const OUTBOX_COLLECTION = 'event_outbox';
 export const INBOX_COLLECTION = 'event_inbox';
@@ -34,6 +38,7 @@ export interface ConsumedEnvelope<TData = unknown> {
   readonly causationId?: string;
   readonly actor: EventActor;
   readonly activity?: ActivityBlock;
+  readonly approval?: ApprovalBlock;
   readonly data: TData;
 }
 

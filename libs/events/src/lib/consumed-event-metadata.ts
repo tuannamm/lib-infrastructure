@@ -2,6 +2,10 @@ import type { ClassConstructor } from 'class-transformer';
 import { validateEventNames } from './integration-event';
 
 export const CONSUMED_EVENT_METADATA = Symbol('lib:consumed-event');
+export const CONSUMED_ANY_EVENT_METADATA = Symbol('lib:consumed-any-event');
+export const CONSUMED_ANY_EVENT_CONFLICT_METADATA = Symbol(
+  'lib:consumed-any-event-conflict',
+);
 
 export interface ConsumedEventOptions<TData extends object = object> {
   type: string;
@@ -57,6 +61,24 @@ export function getConsumedEventMetadata(
   return Reflect.getMetadata(CONSUMED_EVENT_METADATA, target) as
     | ConsumedEventMetadata
     | undefined;
+}
+
+export function getConsumedAnyEventCount(target: object): number {
+  return (
+    (Reflect.getMetadata(CONSUMED_ANY_EVENT_METADATA, target) as
+      | number
+      | undefined) ?? 0
+  );
+}
+
+export function isConsumedAnyEvent(target: object): boolean {
+  return getConsumedAnyEventCount(target) > 0;
+}
+
+export function hasConsumedAnyEventConflict(target: object): boolean {
+  return Boolean(
+    Reflect.getMetadata(CONSUMED_ANY_EVENT_CONFLICT_METADATA, target),
+  );
 }
 
 export function validateConsumedEventMetadata(

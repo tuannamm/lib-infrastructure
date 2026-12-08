@@ -1,10 +1,11 @@
 import {
   isValidEventActor,
   type ActivityBlock,
+  type ApprovalBlock,
   type EventActor,
 } from '@lib-infrastructure/core';
 
-export type { ActivityBlock, EventActor };
+export type { ActivityBlock, ApprovalBlock, EventActor };
 
 /** Business envelope; retry/delivery state belongs in AMQP headers. */
 export interface RmqEvent<T = unknown> {
@@ -18,6 +19,7 @@ export interface RmqEvent<T = unknown> {
   causationId?: string;
   actor: EventActor;
   activity?: ActivityBlock;
+  approval?: ApprovalBlock;
   data: T;
 }
 

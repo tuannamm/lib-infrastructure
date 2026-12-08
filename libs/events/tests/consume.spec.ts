@@ -18,20 +18,27 @@ import {
 import { IsUUID } from 'class-validator';
 import { lastValueFrom, isObservable, of, throwError } from 'rxjs';
 import type { ClientSession } from 'mongoose';
-import { RequestContext } from '@lib-infrastructure/core';
+import {
+  findApprovalBlockIssues,
+  RequestContext,
+} from '@lib-infrastructure/core';
 import {
   getDatabaseConnectionToken,
   UnitOfWork,
 } from '@lib-infrastructure/database';
 import {
+  ANY_EVENT_PATTERN,
+  AnyEvent,
   isNonRetryableError,
   NonRetryableError,
 } from '@lib-infrastructure/rabbitmq';
 import {
+  ConsumedAnyEvent,
   ConsumedEvent,
   EventConsumeModule,
   INBOX_COLLECTION,
   INBOX_TTL_SECONDS,
+  type ApprovalBlock,
   type ConsumedEnvelope,
   type InboxRecord,
 } from '../src';
@@ -906,6 +913,31 @@ describe('EventConsumeModule & @ConsumedEvent (unit)', () => {
       }
     });
 
+    it('delivers envelopes with malformed approval blocks to @ConsumedEvent handlers unchanged so unrelated consumers are unaffected', async () => {
+      const { app, server, inbox, handled } = await createConsumerApp();
+      try {
+        const badReassign = makeEnvelope({
+          approval: { intent: 'reassign', approvers: ['pm-1'] },
+        });
+        const badNull = makeEnvelope({
+          approval: null,
+        });
+
+        await server.dispatchEvent('task.completed', badReassign);
+        await server.dispatchEvent('task.completed', badNull);
+
+        expect(handled).toHaveLength(2);
+        expect(handled[0].event.approval).toEqual({
+          intent: 'reassign',
+          approvers: ['pm-1'],
+        });
+        expect(handled[1].event.approval).toBeNull();
+        expect(inbox.docs).toHaveLength(2);
+      } finally {
+        await app.close();
+      }
+    });
+
     it('deduplicates repeated envelopes: rolls back transaction, skips handler, and returns success', async () => {
       const { app, server, inbox, uow, handled } = await createConsumerApp();
       try {
@@ -1100,6 +1132,425 @@ describe('EventConsumeModule & @ConsumedEvent (unit)', () => {
         expect(received).toHaveLength(1);
         expect(received[0].data).toBeInstanceOf(TaskCompletedData);
         expect(inbox.docs).toHaveLength(1);
+      } finally {
+        await app.close();
+      }
+    });
+  });
+
+  describe('@ConsumedAnyEvent() boot checks & pipeline', () => {
+    it('fails at boot when @ConsumedAnyEvent() is used without EventConsumeModule', async () => {
+      @Controller()
+      class OrphanAnyConsumer {
+        @ConsumedAnyEvent()
+        async handle(
+          @Payload() _event: ConsumedEnvelope<Record<string, unknown>>,
+        ) {}
+      }
+
+      @Module({ controllers: [OrphanAnyConsumer] })
+      class MissingModuleAnyApp {}
+
+      await expect(bootApp(MissingModuleAnyApp)).rejects.toThrow(
+        /EventConsume|UnknownDependencies/i,
+      );
+    });
+
+    it('fails at boot when more than one @ConsumedAnyEvent() exists in the service', async () => {
+      const inbox = new InMemoryInboxCollection();
+      const uow = new TransactionalFakeUnitOfWork((s) =>
+        inbox.rollbackSession(s),
+      );
+
+      @Controller()
+      class TwoInSameController {
+        @ConsumedAnyEvent()
+        async first() {}
+
+        @ConsumedAnyEvent()
+        async second() {}
+      }
+
+      @Module({
+        imports: [EventConsumeModule.forRoot()],
+        controllers: [TwoInSameController],
+        providers: [
+          {
+            provide: getDatabaseConnectionToken(),
+            useValue: createFakeInboxConnection(inbox),
+          },
+          { provide: UnitOfWork, useValue: uow },
+        ],
+      })
+      class DupSameCtrlApp {}
+
+      await expect(bootApp(DupSameCtrlApp)).rejects.toThrow(
+        /@ConsumedAnyEvent|catch-all/i,
+      );
+
+      @Controller()
+      class AnyCtrlA {
+        @ConsumedAnyEvent()
+        async handle() {}
+      }
+
+      @Controller()
+      class AnyCtrlB {
+        @ConsumedAnyEvent()
+        async handle() {}
+      }
+
+      @Module({
+        imports: [EventConsumeModule.forRoot()],
+        controllers: [AnyCtrlA, AnyCtrlB],
+        providers: [
+          {
+            provide: getDatabaseConnectionToken(),
+            useValue: createFakeInboxConnection(inbox),
+          },
+          { provide: UnitOfWork, useValue: uow },
+        ],
+      })
+      class DupCrossCtrlApp {}
+
+      await expect(bootApp(DupCrossCtrlApp)).rejects.toThrow(
+        /@ConsumedAnyEvent|catch-all/i,
+      );
+    });
+
+    it('fails at boot when @ConsumedAnyEvent() is combined with @AnyEvent() (same method, same controller, or separate controllers)', async () => {
+      const inbox = new InMemoryInboxCollection();
+      const uow = new TransactionalFakeUnitOfWork((s) =>
+        inbox.rollbackSession(s),
+      );
+      const dbProviders = [
+        {
+          provide: getDatabaseConnectionToken(),
+          useValue: createFakeInboxConnection(inbox),
+        },
+        { provide: UnitOfWork, useValue: uow },
+      ];
+
+      @Controller()
+      class SameMethodMixed {
+        @AnyEvent()
+        @ConsumedAnyEvent()
+        async handle() {}
+      }
+
+      @Module({
+        imports: [EventConsumeModule.forRoot()],
+        controllers: [SameMethodMixed],
+        providers: dbProviders,
+      })
+      class SameMethodApp {}
+
+      await expect(bootApp(SameMethodApp)).rejects.toThrow(/@AnyEvent/i);
+
+      @Controller()
+      class SameCtrlMixed {
+        @ConsumedAnyEvent()
+        async handleConsumed() {}
+
+        @AnyEvent()
+        async handleRaw() {}
+      }
+
+      @Module({
+        imports: [EventConsumeModule.forRoot()],
+        controllers: [SameCtrlMixed],
+        providers: dbProviders,
+      })
+      class SameCtrlApp {}
+
+      await expect(bootApp(SameCtrlApp)).rejects.toThrow(/@AnyEvent/i);
+
+      @Controller()
+      class RawAnyCtrl {
+        @AnyEvent()
+        async handleRaw() {}
+      }
+
+      @Controller()
+      class ConsumedAnyCtrl {
+        @ConsumedAnyEvent()
+        async handleConsumed() {}
+      }
+
+      @Module({
+        imports: [EventConsumeModule.forRoot()],
+        controllers: [RawAnyCtrl, ConsumedAnyCtrl],
+        providers: dbProviders,
+      })
+      class CrossCtrlMixedApp {}
+
+      await expect(bootApp(CrossCtrlMixedApp)).rejects.toThrow(/@AnyEvent/i);
+    });
+
+    it('fails at boot when @ConsumedAnyEvent() is combined on the same method with @ConsumedEvent or @EventPattern', async () => {
+      const inbox = new InMemoryInboxCollection();
+      const uow = new TransactionalFakeUnitOfWork((s) =>
+        inbox.rollbackSession(s),
+      );
+      const dbProviders = [
+        {
+          provide: getDatabaseConnectionToken(),
+          useValue: createFakeInboxConnection(inbox),
+        },
+        { provide: UnitOfWork, useValue: uow },
+      ];
+
+      @Controller()
+      class MixedWithConsumedEvent {
+        @ConsumedEvent({
+          type: 'task',
+          action: 'completed',
+          version: 1,
+          data: TaskCompletedData,
+        })
+        @ConsumedAnyEvent()
+        async handle() {}
+      }
+
+      @Module({
+        imports: [EventConsumeModule.forRoot()],
+        controllers: [MixedWithConsumedEvent],
+        providers: dbProviders,
+      })
+      class MixedConsumedApp {}
+
+      await expect(bootApp(MixedConsumedApp)).rejects.toThrow(
+        /@ConsumedAnyEvent/i,
+      );
+
+      @Controller()
+      class MixedWithEventPattern {
+        @EventPattern('task.assigned')
+        @ConsumedAnyEvent()
+        async handle() {}
+      }
+
+      @Module({
+        imports: [EventConsumeModule.forRoot()],
+        controllers: [MixedWithEventPattern],
+        providers: dbProviders,
+      })
+      class MixedPatternApp {}
+
+      await expect(bootApp(MixedPatternApp)).rejects.toThrow(
+        /@ConsumedAnyEvent/i,
+      );
+
+      @Controller()
+      class ReverseMixedWithEventPattern {
+        @ConsumedAnyEvent()
+        @EventPattern('task.assigned')
+        async handle() {}
+      }
+
+      @Module({
+        imports: [EventConsumeModule.forRoot()],
+        controllers: [ReverseMixedWithEventPattern],
+        providers: dbProviders,
+      })
+      class ReverseMixedPatternApp {}
+
+      await expect(bootApp(ReverseMixedPatternApp)).rejects.toThrow(
+        /@ConsumedAnyEvent/i,
+      );
+
+      // Separate methods: exact @ConsumedEvent alongside @ConsumedAnyEvent boots cleanly
+      @Controller()
+      class ExactAndCatchAllController {
+        @ConsumedEvent({
+          type: 'task',
+          action: 'completed',
+          version: 1,
+          data: TaskCompletedData,
+        })
+        async onExact(
+          @Payload() _event: ConsumedEnvelope<TaskCompletedData>,
+        ) {}
+
+        @ConsumedAnyEvent()
+        async onAny(
+          @Payload() _event: ConsumedEnvelope<Record<string, unknown>>,
+        ) {}
+      }
+
+      @Module({
+        imports: [EventConsumeModule.forRoot()],
+        controllers: [ExactAndCatchAllController],
+        providers: dbProviders,
+      })
+      class ValidMixedMethodsApp {}
+
+      const validApp = await bootApp(ValidMixedMethodsApp);
+      await validApp.close();
+    });
+
+    it('runs the full inbox + RequestContext + UoW pipeline with raw data, approval block, dedupe, and rollback', async () => {
+      const inbox = new InMemoryInboxCollection();
+      const uow = new TransactionalFakeUnitOfWork((s) =>
+        inbox.rollbackSession(s),
+      );
+      const server = new InMemoryMicroserviceServer();
+      const handled: Array<{
+        event: ConsumedEnvelope<Record<string, unknown>>;
+        ctx: ReturnType<typeof RequestContext.current>;
+        inTx: boolean;
+      }> = [];
+      let shouldThrow: Error | undefined;
+
+      @Controller()
+      class ApprovalCatchAllConsumer {
+        @ConsumedAnyEvent()
+        async handle(
+          @Payload() event: ConsumedEnvelope<Record<string, unknown>>,
+        ): Promise<void> {
+          handled.push({
+            event,
+            ctx: RequestContext.current(),
+            inTx: uow.inTransaction(),
+          });
+          if (shouldThrow) throw shouldThrow;
+        }
+      }
+
+      @Module({
+        imports: [EventConsumeModule.forRoot()],
+        controllers: [ApprovalCatchAllConsumer],
+        providers: [
+          {
+            provide: getDatabaseConnectionToken(),
+            useValue: createFakeInboxConnection(inbox),
+          },
+          { provide: UnitOfWork, useValue: uow },
+        ],
+      })
+      class CatchAllApp {}
+
+      const app = await bootApp(CatchAllApp);
+      const ms = app.connectMicroservice(
+        { strategy: server },
+        { deferInitialization: true },
+      );
+      ms.useGlobalFilters(new PassthroughRpcFilter());
+      await app.startAllMicroservices();
+
+      try {
+        const approval: ApprovalBlock = {
+          intent: 'request',
+          subject: { type: 'timesheet', id: 'ts-1', label: 'Week 49' },
+          scope: { projectId: 'proj-1', label: 'Apollo' },
+          approvers: ['pm-1'],
+        };
+        const raw = makeEnvelope({
+          type: 'timesheet',
+          action: 'submitted',
+          version: 2,
+          actor: { type: 'user', id: 'emp-42' },
+          approval,
+          data: { arbitraryNested: { a: 1 }, keepExtra: true },
+        });
+
+        await server.dispatchEvent(ANY_EVENT_PATTERN, raw);
+        expect(handled).toHaveLength(1);
+        expect(handled[0].inTx).toBe(true);
+        expect(handled[0].ctx).toEqual({
+          requestId: raw.correlationId,
+          causationId: raw.id,
+          actor: { type: 'user', id: 'emp-42' },
+        });
+        expect(handled[0].event.approval).toEqual(approval);
+        expect(handled[0].event.data).toEqual({
+          arbitraryNested: { a: 1 },
+          keepExtra: true,
+        });
+        expect(inbox.docs).toHaveLength(1);
+        expect(inbox.docs[0]).toEqual({
+          _id: `w-analytics-service:${raw.id}`,
+          consumer: 'w-analytics-service',
+          eventId: raw.id,
+          routingKey: 'timesheet.submitted',
+          version: 2,
+          source: 'w-resource-management',
+          processedAt: expect.any(Date),
+        });
+
+        // Duplicate delivery -> skipped and rolled back
+        await expect(
+          server.dispatchEvent(ANY_EVENT_PATTERN, raw),
+        ).resolves.toBeUndefined();
+        expect(handled).toHaveLength(1);
+        expect(inbox.docs).toHaveLength(1);
+
+        // Handler error -> rolls back inbox and propagates error
+        shouldThrow = new Error('transient-catch-all-err');
+        const failingRaw = makeEnvelope({
+          type: 'timesheet',
+          action: 'submitted',
+          data: { id: 'ts-2' },
+        });
+        await expect(
+          server.dispatchEvent(ANY_EVENT_PATTERN, failingRaw),
+        ).rejects.toBe(shouldThrow);
+        expect(inbox.docs).toHaveLength(1);
+        shouldThrow = undefined;
+
+        // Malformed approval blocks still reach @ConsumedAnyEvent() so the worker
+        // can inspect them with findApprovalBlockIssues() itself.
+        const badApprovalRaw = makeEnvelope({
+          type: 'timesheet',
+          action: 'submitted',
+          approval: { intent: 'reassign', approvers: ['u-1'] },
+          data: { id: 'ts-bad-approval' },
+        });
+        await server.dispatchEvent(ANY_EVENT_PATTERN, badApprovalRaw);
+        expect(handled).toHaveLength(3);
+        expect(handled[2].event.approval).toEqual({
+          intent: 'reassign',
+          approvers: ['u-1'],
+        });
+        expect(
+          findApprovalBlockIssues(handled[2].event.approval).length,
+        ).toBeGreaterThan(0);
+        expect(inbox.docs).toHaveLength(2);
+
+        const badNullApprovalRaw = makeEnvelope({
+          type: 'timesheet',
+          action: 'submitted',
+          approval: null,
+          data: { id: 'ts-null-approval' },
+        });
+        await server.dispatchEvent(ANY_EVENT_PATTERN, badNullApprovalRaw);
+        expect(handled).toHaveLength(4);
+        expect(handled[3].event.approval).toBeNull();
+        expect(
+          findApprovalBlockIssues(handled[3].event.approval).length,
+        ).toBeGreaterThan(0);
+        expect(inbox.docs).toHaveLength(3);
+
+        // Invalid envelopes -> NonRetryableError('invalid-data'), no UoW opened
+        const uowRunsBeforeBad = uow.runCount;
+        const badEnvelopes = [
+          makeEnvelope({ version: 0 }),
+          makeEnvelope({ version: undefined }),
+          makeEnvelope({ actor: { type: 'bot', id: 'x' } }),
+          makeEnvelope({ data: null }),
+          makeEnvelope({ data: ['not-a-record'] }),
+        ];
+        for (const bad of badEnvelopes) {
+          let caught: unknown;
+          try {
+            await server.dispatchEvent(ANY_EVENT_PATTERN, bad);
+          } catch (err) {
+            caught = err;
+          }
+          expect(caught).toBeInstanceOf(NonRetryableError);
+          expect((caught as NonRetryableError).reason).toBe('invalid-data');
+        }
+        expect(uow.runCount).toBe(uowRunsBeforeBad);
       } finally {
         await app.close();
       }

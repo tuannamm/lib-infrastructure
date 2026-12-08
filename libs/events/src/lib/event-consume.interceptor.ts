@@ -7,8 +7,11 @@ import {
 import { ModuleRef } from '@nestjs/core';
 import {
   isValidActivityBlock,
+  isValidApprovalBlock,
   isValidEventActor,
   RequestContext,
+  type ActivityBlock,
+  type ApprovalBlock,
 } from '@lib-infrastructure/core';
 import {
   UnitOfWork,
@@ -20,6 +23,7 @@ import { NonRetryableError } from '@lib-infrastructure/rabbitmq';
 import { defer, lastValueFrom, type Observable } from 'rxjs';
 import {
   getConsumedEventMetadata,
+  isConsumedAnyEvent,
   type ConsumedEventMetadata,
 } from './consumed-event-metadata';
 import {
@@ -28,7 +32,7 @@ import {
   type InboxRecord,
   type ResolvedEventConsumeOptions,
 } from './contracts';
-import { validateConsumedEventData } from './validate-data';
+import { cloneApprovalBlock, validateConsumedEventData } from './validate-data';
 
 class DuplicateEventError extends Error {
   constructor() {
@@ -118,6 +122,21 @@ export class EventConsumeRuntime {
     meta: ConsumedEventMetadata,
     next: CallHandler,
   ): Promise<unknown> {
+    return this.executeInternal(ctx, meta, next);
+  }
+
+  async executeAny(
+    ctx: ExecutionContext,
+    next: CallHandler,
+  ): Promise<unknown> {
+    return this.executeInternal(ctx, undefined, next);
+  }
+
+  private async executeInternal(
+    ctx: ExecutionContext,
+    meta: ConsumedEventMetadata | undefined,
+    next: CallHandler,
+  ): Promise<unknown> {
     const raw = ctx.switchToRpc().getData<unknown>();
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
       throw new NonRetryableError('invalid-data');
@@ -126,14 +145,22 @@ export class EventConsumeRuntime {
     const envelope = raw as Record<string, unknown>;
 
     // 1. Version check before payload validation or DB work.
-    if (envelope.version !== meta.version) {
-      throw new NonRetryableError('unsupported-version');
+    if (meta) {
+      if (envelope.version !== meta.version) {
+        throw new NonRetryableError('unsupported-version');
+      }
+    } else if (
+      typeof envelope.version !== 'number' ||
+      !Number.isSafeInteger(envelope.version) ||
+      envelope.version < 1
+    ) {
+      throw new NonRetryableError('invalid-data');
     }
 
     if (
       !isNonEmptyString(envelope.id) ||
-      typeof envelope.type !== 'string' ||
-      typeof envelope.action !== 'string' ||
+      !isNonEmptyString(envelope.type) ||
+      !isNonEmptyString(envelope.action) ||
       typeof envelope.source !== 'string' ||
       typeof envelope.occurredAt !== 'string' ||
       !isNonEmptyString(envelope.correlationId) ||
@@ -146,11 +173,23 @@ export class EventConsumeRuntime {
       throw new NonRetryableError('invalid-data');
     }
 
-    // 2. Validate consumer-owned data class (whitelist strip, extra fields ignored).
-    const validatedData = validateConsumedEventData(meta.data, envelope.data);
+    // 2. Validate consumer-owned data class for @ConsumedEvent, or require plain record for @ConsumedAnyEvent.
+    let consumedData: unknown;
+    if (meta) {
+      consumedData = validateConsumedEventData(meta.data, envelope.data);
+    } else {
+      if (
+        !envelope.data ||
+        typeof envelope.data !== 'object' ||
+        Array.isArray(envelope.data)
+      ) {
+        throw new NonRetryableError('invalid-data');
+      }
+      consumedData = envelope.data as Record<string, unknown>;
+    }
 
     const actor = { type: envelope.actor.type, id: envelope.actor.id };
-    const activity =
+    const activity: ActivityBlock | undefined =
       envelope.activity !== undefined
         ? {
             target: {
@@ -168,12 +207,18 @@ export class EventConsumeRuntime {
               : {}),
           }
         : undefined;
+    const approval: ApprovalBlock | undefined =
+      envelope.approval !== undefined
+        ? isValidApprovalBlock(envelope.approval)
+          ? cloneApprovalBlock(envelope.approval)
+          : (envelope.approval as ApprovalBlock)
+        : undefined;
 
     const consumedEnvelope: ConsumedEnvelope = {
       id: envelope.id,
       type: envelope.type,
       action: envelope.action,
-      version: envelope.version,
+      version: envelope.version as number,
       source: envelope.source,
       occurredAt: envelope.occurredAt,
       correlationId: envelope.correlationId,
@@ -182,7 +227,8 @@ export class EventConsumeRuntime {
         : {}),
       actor,
       ...(activity !== undefined ? { activity } : {}),
-      data: validatedData,
+      ...(approval !== undefined ? { approval } : {}),
+      data: consumedData,
     };
 
     const args = ctx.getArgs();
@@ -190,7 +236,9 @@ export class EventConsumeRuntime {
 
     const uow = this.resolveUnitOfWork();
     const inboxCollection = this.resolveInboxCollection();
-    const routingKey = `${meta.type}.${meta.action}`;
+    const routingKey = meta
+      ? `${meta.type}.${meta.action}`
+      : `${consumedEnvelope.type}.${consumedEnvelope.action}`;
 
     // 3. Propagate RequestContext (correlationId -> requestId, event.id -> causationId, actor -> actor).
     return RequestContext.run(
@@ -290,8 +338,14 @@ export class EventConsumeInterceptor implements NestInterceptor {
 
   intercept(ctx: ExecutionContext, next: CallHandler): Observable<unknown> {
     if (ctx.getType() !== 'rpc') return next.handle();
-    const meta = getConsumedEventMetadata(ctx.getHandler());
-    if (!meta) return next.handle();
-    return defer(() => this.runtime.execute(ctx, meta, next));
+    const handler = ctx.getHandler();
+    const meta = getConsumedEventMetadata(handler);
+    if (meta) {
+      return defer(() => this.runtime.execute(ctx, meta, next));
+    }
+    if (isConsumedAnyEvent(handler)) {
+      return defer(() => this.runtime.executeAny(ctx, next));
+    }
+    return next.handle();
   }
 }

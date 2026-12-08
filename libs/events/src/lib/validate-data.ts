@@ -10,7 +10,9 @@ import {
 } from 'class-validator';
 import {
   findActivityBlockIssues,
+  findApprovalBlockIssues,
   type ActivityBlock,
+  type ApprovalBlock,
 } from '@lib-infrastructure/core';
 import { NonRetryableError } from '@lib-infrastructure/rabbitmq';
 import { EventValidationError } from './errors';
@@ -101,6 +103,47 @@ export function validateActivityBlock(
         }
       : {}),
   };
+}
+
+export function cloneApprovalBlock(valid: ApprovalBlock): ApprovalBlock {
+  if (valid.intent === 'request') {
+    return {
+      intent: 'request',
+      subject: {
+        type: valid.subject.type,
+        id: valid.subject.id,
+        label: valid.subject.label,
+      },
+      ...(valid.scope !== undefined
+        ? {
+            scope: {
+              projectId: valid.scope.projectId,
+              label: valid.scope.label,
+            },
+          }
+        : {}),
+      approvers: [...valid.approvers],
+    };
+  }
+  return {
+    intent: 'reassign',
+    scope: {
+      projectId: valid.scope.projectId,
+      label: valid.scope.label,
+    },
+    approvers: [...valid.approvers],
+  };
+}
+
+export function validateApprovalBlock(
+  eventName: string,
+  approval: unknown,
+): ApprovalBlock {
+  const issues = findApprovalBlockIssues(approval);
+  if (issues.length > 0) {
+    throw new EventValidationError(eventName, issues);
+  }
+  return cloneApprovalBlock(approval as ApprovalBlock);
 }
 
 /**

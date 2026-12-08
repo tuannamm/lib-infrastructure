@@ -10,6 +10,7 @@ export {
 export { EventPublishModule } from './lib/event-publish.module';
 export { EventConsumeModule } from './lib/event-consume.module';
 export { ConsumedEvent } from './lib/consumed-event';
+export { ConsumedAnyEvent } from './lib/consumed-any-event';
 export {
   type ConsumedEventMetadata,
   type ConsumedEventOptions,
@@ -31,6 +32,7 @@ export {
   OUTBOX_COLLECTION,
   OUTBOX_TTL_SECONDS,
   type ActivityBlock,
+  type ApprovalBlock,
   type ConsumedEnvelope,
   type EventActor,
   type EventConsumeModuleOptions,

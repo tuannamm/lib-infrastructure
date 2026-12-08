@@ -29,7 +29,12 @@ import type { ResolvedRabbitMQOptions } from './options';
 import { withDeadline } from './options';
 import { declareTopology, queueOptions, retryQueueName } from './topology';
 import { RabbitMQLogger } from './safe-logger';
-import { ANY_EVENT_EXTRA, ANY_EVENT_PATTERN } from './any-event';
+import {
+  ANY_EVENT_DIRECT_EXTRA,
+  ANY_EVENT_EXTRA,
+  ANY_EVENT_PATTERN,
+  CONSUMED_ANY_EVENT_EXTRA,
+} from './any-event';
 
 export class RabbitMQConfigurationError extends Error {
   constructor(message: string) {
@@ -158,6 +163,11 @@ export class RabbitMQServer extends ServerRMQ {
   ): void {
     const isAnyEvent = Boolean(extras?.[ANY_EVENT_EXTRA]);
     if (isAnyEvent) {
+      if (extras?.[ANY_EVENT_DIRECT_EXTRA] && extras?.[CONSUMED_ANY_EVENT_EXTRA]) {
+        throw new RabbitMQConfigurationError(
+          '@AnyEvent() cannot be combined with @ConsumedAnyEvent()',
+        );
+      }
       if (!isEventHandler || pattern !== ANY_EVENT_PATTERN) {
         throw new RabbitMQConfigurationError(
           '@AnyEvent() cannot be combined with @EventPattern() or @MessagePattern()',

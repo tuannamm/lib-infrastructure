@@ -1,4 +1,8 @@
-import type { ActivityBlock, EventActor } from '@lib-infrastructure/core';
+import type {
+  ActivityBlock,
+  ApprovalBlock,
+  EventActor,
+} from '@lib-infrastructure/core';
 
 export interface EventEnvelope<TData = object> {
   id: string;
@@ -11,6 +15,7 @@ export interface EventEnvelope<TData = object> {
   causationId?: string;
   actor: EventActor;
   activity?: ActivityBlock;
+  approval?: ApprovalBlock;
   data: TData;
 }
 

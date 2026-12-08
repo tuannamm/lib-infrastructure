@@ -1,5 +1,9 @@
 import type { ClassConstructor } from 'class-transformer';
-import type { ActivityBlock, EventActor } from '@lib-infrastructure/core';
+import type {
+  ActivityBlock,
+  ApprovalBlock,
+  EventActor,
+} from '@lib-infrastructure/core';
 
 export const INTEGRATION_EVENT_METADATA = Symbol('lib:integration-event');
 export const EVENT_NAME_PATTERN = /^[a-z][a-z0-9_]*$/;
@@ -10,6 +14,7 @@ export interface IntegrationEventOptions<TData extends object = object> {
   version: number;
   data: ClassConstructor<TData>;
   activity?: (data: TData) => ActivityBlock;
+  approval?: (data: TData) => ApprovalBlock;
 }
 
 export interface IntegrationEventMetadata<TData extends object = object> {
@@ -18,6 +23,7 @@ export interface IntegrationEventMetadata<TData extends object = object> {
   readonly version: number;
   readonly data: ClassConstructor<TData>;
   readonly activity?: (data: TData) => ActivityBlock;
+  readonly approval?: (data: TData) => ApprovalBlock;
 }
 
 export type IntegrationEventClass<TData = any> = abstract new (
@@ -33,6 +39,7 @@ export type IntegrationEventClass<TData = any> = abstract new (
   readonly causationId?: string;
   readonly actor: EventActor;
   readonly activity?: ActivityBlock;
+  readonly approval?: ApprovalBlock;
   readonly data: TData;
 };
 
@@ -120,6 +127,11 @@ export function validateIntegrationEventMetadata(
   if (meta.activity !== undefined && typeof meta.activity !== 'function') {
     issues.push(
       `Invalid event activity extractor on ${className} (must be a function)`,
+    );
+  }
+  if (meta.approval !== undefined && typeof meta.approval !== 'function') {
+    issues.push(
+      `Invalid event approval extractor on ${className} (must be a function)`,
     );
   }
   if (!(target.prototype instanceof baseEventClass)) {

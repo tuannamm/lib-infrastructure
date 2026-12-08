@@ -16,7 +16,13 @@ import {
   type DatabaseConnection,
 } from '@lib-infrastructure/database';
 import {
+  ANY_EVENT_PATTERN,
+  getAnyEventDecoratorCount,
+} from '@lib-infrastructure/rabbitmq';
+import {
+  getConsumedAnyEventCount,
   getConsumedEventMetadata,
+  hasConsumedAnyEventConflict,
   validateConsumedEventMetadata,
 } from './consumed-event-metadata';
 import {
@@ -60,12 +66,19 @@ function resolveMethodDescriptor(
   return undefined;
 }
 
+const PATTERN_METADATA = 'microservices:pattern';
+const PATTERN_HANDLER_METADATA = 'microservices:handler_type';
+// Mirrors PatternHandler.EVENT in @nestjs/microservices/enums/pattern-handler.enum.
+const PATTERN_HANDLER_EVENT = 2;
+
 function validateDiscoveredConsumedEvents(
   discovery: DiscoveryService,
 ): string[] {
   const issues: string[] = [];
   const scanner = new MetadataScanner();
   const seenPrototypes = new Set<object>();
+  const consumedAnyHandlers: string[] = [];
+  const rawAnyHandlers: string[] = [];
 
   const wrappers = [
     ...discovery.getControllers(),
@@ -84,13 +97,65 @@ function validateDiscoveredConsumedEvents(
       const handler = descriptor?.value;
       if (!handler || typeof handler !== 'function') continue;
 
+      const handlerLabel = `${className}.${methodName}`;
       const meta = getConsumedEventMetadata(handler);
-      if (!meta) continue;
+      const consumedAnyCount = getConsumedAnyEventCount(handler);
+      const rawAnyCount = getAnyEventDecoratorCount(handler);
 
-      issues.push(
-        ...validateConsumedEventMetadata(`${className}.${methodName}`, meta),
-      );
+      if (meta) {
+        issues.push(...validateConsumedEventMetadata(handlerLabel, meta));
+      }
+
+      if (consumedAnyCount > 0) {
+        consumedAnyHandlers.push(handlerLabel);
+        if (consumedAnyCount > 1) {
+          issues.push(
+            `Duplicate @ConsumedAnyEvent() decorator on ${handlerLabel}`,
+          );
+        }
+        if (meta) {
+          issues.push(
+            `@ConsumedAnyEvent() cannot be combined with @ConsumedEvent() on ${handlerLabel}`,
+          );
+        }
+        if (rawAnyCount > 0) {
+          issues.push(
+            `@ConsumedAnyEvent() cannot be combined with @AnyEvent() on ${handlerLabel}`,
+          );
+        }
+        const patterns = Reflect.getMetadata(PATTERN_METADATA, handler) as
+          | unknown[]
+          | undefined;
+        const handlerType = Reflect.getMetadata(
+          PATTERN_HANDLER_METADATA,
+          handler,
+        ) as number | undefined;
+        if (
+          hasConsumedAnyEventConflict(handler) ||
+          handlerType !== PATTERN_HANDLER_EVENT ||
+          !Array.isArray(patterns) ||
+          patterns.length !== 1 ||
+          patterns[0] !== ANY_EVENT_PATTERN
+        ) {
+          issues.push(
+            `@ConsumedAnyEvent() cannot be combined with @EventPattern() or @MessagePattern() on ${handlerLabel}`,
+          );
+        }
+      } else if (rawAnyCount > 0) {
+        rawAnyHandlers.push(handlerLabel);
+      }
     }
+  }
+
+  if (consumedAnyHandlers.length > 1) {
+    issues.push(
+      `Duplicate @ConsumedAnyEvent() handler (${consumedAnyHandlers.join(', ')}): at most one catch-all event handler is allowed per service`,
+    );
+  }
+  if (consumedAnyHandlers.length > 0 && rawAnyHandlers.length > 0) {
+    issues.push(
+      `@ConsumedAnyEvent() (${consumedAnyHandlers.join(', ')}) cannot be used together with @AnyEvent() (${rawAnyHandlers.join(', ')}) in the same service`,
+    );
   }
 
   return issues;

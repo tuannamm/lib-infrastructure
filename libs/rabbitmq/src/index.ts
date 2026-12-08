@@ -13,10 +13,17 @@ export {
 export {
   EVENT_VERSION_HEADER,
   type ActivityBlock,
+  type ApprovalBlock,
   type EventActor,
   type RmqEvent,
 } from './lib/event';
-export { AnyEvent } from './lib/any-event';
+export {
+  ANY_EVENT_EXTRA,
+  ANY_EVENT_PATTERN,
+  CONSUMED_ANY_EVENT_EXTRA,
+  AnyEvent,
+  getAnyEventDecoratorCount,
+} from './lib/any-event';
 export { RabbitMQLogger, formatRabbitMQLog } from './lib/safe-logger';
 
 export {

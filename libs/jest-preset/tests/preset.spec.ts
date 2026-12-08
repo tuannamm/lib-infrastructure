@@ -42,4 +42,5 @@ it('maps every workspace library and subpath export to an existing source file',
     }
   }
   expect(mapper['^@lib-infrastructure/core$']).toBe(path.resolve(libsDir, 'core/src/index.ts'));
+  expect(mapper['^@lib-infrastructure/database/testing$']).toBe(path.resolve(libsDir, 'database/testing/mongo-replica-set.cjs'));
 });

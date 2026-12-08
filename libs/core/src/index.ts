@@ -3,10 +3,14 @@ export * from '@org/service-discovery-client';
 export { RequestContext, type RequestContextData } from './lib/request-context';
 export {
   MAX_ACTIVITY_LABEL_LENGTH,
+  MAX_APPROVAL_APPROVERS,
   findActivityBlockIssues,
+  findApprovalBlockIssues,
   isValidActivityBlock,
+  isValidApprovalBlock,
   isValidEventActor,
   type ActivityBlock,
+  type ApprovalBlock,
   type EventActor,
 } from './lib/event-types';
 export {

@@ -3,6 +3,7 @@ import {
   isValidEventActor,
   RequestContext,
   type ActivityBlock,
+  type ApprovalBlock,
   type EventActor,
 } from '@lib-infrastructure/core';
 import { getIntegrationEventMetadata } from './integration-event';
@@ -18,6 +19,7 @@ export abstract class BaseEvent<TData = unknown> {
   readonly causationId?: string;
   readonly actor: EventActor;
   readonly activity?: ActivityBlock;
+  readonly approval?: ApprovalBlock;
   readonly data: TData;
 
   constructor(data: TData) {
@@ -47,6 +49,13 @@ export abstract class BaseEvent<TData = unknown> {
         this.activity = meta.activity(data);
       } catch {
         // Leave activity unset so publish-time validation raises EventValidationError.
+      }
+    }
+    if (typeof meta?.approval === 'function') {
+      try {
+        this.approval = meta.approval(data);
+      } catch {
+        // Leave approval unset so publish-time validation raises EventValidationError.
       }
     }
   }
