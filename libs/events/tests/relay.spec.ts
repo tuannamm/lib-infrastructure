@@ -74,6 +74,7 @@ describe('OutboxRelayService', () => {
   async function bootRelay(options: {
     collection: InMemoryOutboxCollection;
     publishEvent: jest.Mock;
+    publishCommand?: jest.Mock;
     exchange?: string;
     relay?: {
       intervalMs?: number;
@@ -107,7 +108,7 @@ describe('OutboxRelayService', () => {
         { provide: UnitOfWork, useValue: new FakeUnitOfWork() },
         {
           provide: RabbitMQService,
-          useValue: { publishEvent: options.publishEvent },
+          useValue: { publishEvent: options.publishEvent, publishCommand: options.publishCommand },
         },
       ],
     })
@@ -120,6 +121,32 @@ describe('OutboxRelayService', () => {
     await app.init();
     return { app, relay: app.get(OutboxRelayService) };
   }
+
+  it('isolates command/event namespaces with the same destination and preserves legacy/new event FIFO', async () => {
+    const collection = new InMemoryOutboxCollection();
+    const time = Date.now() - 1000;
+    collection.docs.push(
+      makeDoc({ _id: 'command-first', kind: 'command', destination: 'pm.events', createdAt: new Date(time) }),
+      makeDoc({ _id: 'legacy-first', createdAt: new Date(time + 1) }),
+      makeDoc({ _id: 'new-middle', kind: 'event', destination: 'pm.events', createdAt: new Date(time + 2) }),
+      makeDoc({ _id: 'legacy-last', createdAt: new Date(time + 3) }),
+    );
+    const publishEvent = jest.fn().mockResolvedValue(undefined);
+    const publishCommand = jest.fn().mockRejectedValue(Object.assign(new Error('unroutable'), { code: 'UNROUTABLE' }));
+    const { app, relay } = await bootRelay({ collection, publishEvent, publishCommand });
+    try {
+      expect(await relay.processBatch()).toBe(3);
+      expect(publishEvent.mock.calls.map(([event]) => event.id)).toEqual(['legacy-first', 'new-middle', 'legacy-last']);
+      expect(publishCommand).toHaveBeenCalledTimes(1);
+      expect(collection.docs[0]).toMatchObject({ status: 'pending', attempts: 1 });
+      expect(await relay.processBatch()).toBe(0);
+      expect(publishCommand).toHaveBeenCalledTimes(1);
+      expect(collection.createdIndexes).toContainEqual({
+        spec: { source: 1, kind: 1, destination: 1, status: 1, createdAt: 1, seq: 1, _id: 1 },
+        options: { name: 'event_outbox_source_kind_destination_status_fifo' },
+      });
+    } finally { await app.close(); }
+  });
 
   it('creates FIFO and 7-day TTL indexes on init', async () => {
     const collection = new InMemoryOutboxCollection();

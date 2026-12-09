@@ -10,6 +10,7 @@ import {
 import { throwError } from 'rxjs';
 import { isNonRetryableError } from './non-retryable-error';
 import { EVENT_HEADER } from './event';
+import { COMMAND_HEADER } from './command';
 import type { MicroserviceOptions } from '@nestjs/microservices';
 import { RabbitMQService } from './rabbitmq.service';
 import { RabbitMQConfigurationError } from './server';
@@ -29,13 +30,16 @@ class NonRetryableEventFilter extends BaseRpcExceptionFilter {
       typeof rpcContext?.getMessage === 'function'
         ? rpcContext.getMessage()
         : undefined;
-    if (
-      isNonRetryableError(error) &&
+    const isExchangeEvent = Boolean(
       this.exchange &&
-      message &&
-      (message.fields?.exchange === this.exchange ||
-        message.properties?.headers?.[EVENT_HEADER] === 1)
-    ) {
+        message &&
+        (message.fields?.exchange === this.exchange ||
+          message.properties?.headers?.[EVENT_HEADER] === 1),
+    );
+    const isCommand = Boolean(
+      message && message.properties?.headers?.[COMMAND_HEADER] === 1,
+    );
+    if (isNonRetryableError(error) && (isExchangeEvent || isCommand)) {
       return throwError(() => error);
     }
     return super.catch(error, host);

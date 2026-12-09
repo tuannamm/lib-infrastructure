@@ -8,6 +8,7 @@ import {
   getUnitOfWorkToken,
   type DatabaseConnection,
 } from '@lib-infrastructure/database';
+import { eventRoutingKey } from '@lib-infrastructure/rabbitmq';
 import { Types } from 'mongoose';
 import { BaseEvent } from './base-event';
 import {
@@ -162,9 +163,17 @@ export class OutboxEventPublisher implements IEventPublisher<IEvent> {
       data: validatedData,
     };
 
+    try {
+      eventRoutingKey(envelope);
+    } catch {
+      throw new EventValidationError(eventName, ['envelope']);
+    }
+
     const now = new Date();
     const record: OutboxRecord = {
       _id: envelope.id,
+      kind: 'event',
+      destination: this.options.exchange,
       seq: new Types.ObjectId(),
       source: this.registry.source,
       routingKey: `${meta.type}.${meta.action}`,

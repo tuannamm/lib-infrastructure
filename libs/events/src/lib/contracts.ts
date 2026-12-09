@@ -4,7 +4,7 @@ import type {
   ApprovalBlock,
   EventActor,
 } from '@lib-infrastructure/core';
-import type { RmqEvent } from '@lib-infrastructure/rabbitmq';
+import type { RmqEvent, RmqCommand, PublishCommandOptions } from '@lib-infrastructure/rabbitmq';
 import type { OutboxLastError } from './safe-error';
 
 export type { ActivityBlock, ApprovalBlock, EventActor };
@@ -42,6 +42,25 @@ export interface ConsumedEnvelope<TData = unknown> {
   readonly data: TData;
 }
 
+export interface CommandEnvelope<TData = unknown> {
+  readonly id: string;
+  readonly pattern: string;
+  readonly version: number;
+  readonly source: string;
+  readonly target: string;
+  readonly occurredAt: string;
+  readonly correlationId: string;
+  readonly causationId?: string;
+  readonly actor: EventActor;
+  readonly data: TData;
+}
+export type ConsumedCommandEnvelope<TData = unknown> = CommandEnvelope<TData>;
+
+/** Transport seam: default exchange, mandatory delivery and publisher confirm. */
+export interface CommandTransport {
+  publishCommand(command: RmqCommand, options?: PublishCommandOptions): Promise<void>;
+}
+
 export interface InboxRecord {
   _id: string;
   consumer: string;
@@ -69,7 +88,9 @@ export interface OutboxRecord<TData = unknown> {
   seq?: Types.ObjectId;
   source: string;
   routingKey: string;
-  envelope: EventEnvelope<TData>;
+  kind?: 'event' | 'command';
+  destination?: string;
+  envelope: EventEnvelope<TData> | CommandEnvelope<TData>;
   status: OutboxStatus;
   attempts: number;
   nextAttemptAt: Date;

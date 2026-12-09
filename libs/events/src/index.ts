@@ -51,3 +51,12 @@ export {
   type OutboxLastError,
   type OutboxLogPayload,
 } from './lib/safe-error';
+
+export { BaseCommand } from './lib/base-command';
+export { OutgoingCommand, parseCommandTargets, resetDecoratedOutgoingCommands, type OutgoingCommandOptions, type OutgoingCommandMetadata } from './lib/outgoing-command';
+export { CommandRegistry } from './lib/command-registry';
+export { CommandBus } from './lib/command-bus';
+export { CommandPublishModule } from './lib/command-publish.module';
+export { CommandOutsideTransactionError, CommandValidationError } from './lib/errors';
+export { ConsumedCommand, type ConsumedCommandOptions } from './lib/consumed-command';
+export type { CommandEnvelope, ConsumedCommandEnvelope, CommandTransport } from './lib/contracts';

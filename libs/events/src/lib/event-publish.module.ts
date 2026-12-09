@@ -20,6 +20,10 @@ import {
   getDecoratedIntegrationEvents,
   type IntegrationEventClass,
 } from './integration-event';
+import { CommandBus } from './command-bus';
+import { CommandRegistry } from './command-registry';
+import { CommandFeatureRegistration } from './command-publish.module';
+import { getDecoratedOutgoingCommands } from './outgoing-command';
 import { OutboxEventPublisher } from './outbox-publisher';
 import { OutboxRelayService } from './outbox-relay';
 
@@ -93,6 +97,26 @@ export class EventPublishModule {
       providers: [
         { provide: EVENT_PUBLISH_OPTIONS, useValue: resolved },
         EventRegistry,
+        CommandBus,
+        {
+          provide: CommandRegistry,
+          inject: [DiscoveryService, { token: connectionToken, optional: true }],
+          useFactory: async (discovery: DiscoveryService, connection?: DatabaseConnection) => {
+            const registry = new CommandRegistry();
+            const classes = discovery.getProviders().map(wrapper => wrapper.instance)
+              .filter((value): value is CommandFeatureRegistration => value instanceof CommandFeatureRegistration)
+              .flatMap(value => value.commands);
+            try {
+              registry.registerAndValidate(classes, getDecoratedOutgoingCommands(), process.env.SERVICE_NAME);
+            } catch (error) {
+              if (connection && typeof connection.close === 'function') {
+                await connection.close().catch(() => undefined);
+              }
+              throw error;
+            }
+            return registry;
+          },
+        },
         OutboxEventPublisher,
         OutboxRelayService,
         {
@@ -141,7 +165,7 @@ export class EventPublishModule {
           },
         },
       ],
-      exports: [EventRegistry, OutboxEventPublisher, OutboxRelayService],
+      exports: [EVENT_PUBLISH_OPTIONS, CommandBus, CommandRegistry, EventRegistry, OutboxEventPublisher, OutboxRelayService],
     };
   }
 

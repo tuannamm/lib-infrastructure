@@ -4,12 +4,41 @@ import {
   type AmqpConnectionManager,
   type ChannelWrapper,
 } from 'amqp-connection-manager';
-import type { ConfirmChannel, ConsumeMessage, Options } from 'amqplib';
+import type { ConfirmChannel, Message, Options } from 'amqplib';
 import type { ResolvedRabbitMQOptions } from './options';
 import { withDeadline } from './options';
 import { RabbitMQLogger } from './safe-logger';
 
 const TRANSFER_HEADER = 'x-rmq-transfer-id';
+
+interface ReturnedMessageInfo {
+  replyCode?: number;
+  replyText?: string;
+  exchange?: string;
+  routingKey?: string;
+}
+
+export class UnroutableMessageError extends Error {
+  override readonly name = 'UnroutableMessageError';
+  readonly code = 'UNROUTABLE' as const;
+  readonly exchange: string;
+  readonly routingKey: string;
+  readonly replyCode?: number;
+  readonly replyText?: string;
+
+  constructor(details: {
+    exchange: string;
+    routingKey: string;
+    replyCode?: number;
+    replyText?: string;
+  }) {
+    super('RabbitMQ message has no matching queue');
+    this.exchange = details.exchange;
+    this.routingKey = details.routingKey;
+    this.replyCode = details.replyCode;
+    this.replyText = details.replyText;
+  }
+}
 
 function hasControlChar(value: string): boolean {
   for (let i = 0; i < value.length; i++) {
@@ -22,7 +51,7 @@ function hasControlChar(value: string): boolean {
 export class EventPublisher {
   private connection?: AmqpConnectionManager;
   private channel?: ChannelWrapper;
-  private readonly returned = new Set<string>();
+  private readonly returned = new Map<string, ReturnedMessageInfo>();
   private readonly pending = new Set<string>();
   private readonly assertedExchanges = new Set<string>();
   private readonly logger = new RabbitMQLogger('RabbitMQPublisher');
@@ -43,10 +72,17 @@ export class EventPublisher {
       confirm: true,
       json: false,
       setup: async (raw: ConfirmChannel) => {
-        raw.on('return', (message: ConsumeMessage) => {
+        raw.on('return', (message: Message) => {
           const token = message.properties.headers?.[TRANSFER_HEADER];
-          if (typeof token === 'string' && this.pending.has(token))
-            this.returned.add(token);
+          if (typeof token === 'string' && this.pending.has(token)) {
+            const fields = message.fields as Partial<ReturnedMessageInfo>;
+            this.returned.set(token, {
+              replyCode: fields?.replyCode,
+              replyText: fields?.replyText,
+              exchange: fields?.exchange,
+              routingKey: fields?.routingKey,
+            });
+          }
         });
         if (this.config.exchange) {
           await raw.assertExchange(this.config.exchange, 'topic', {
@@ -122,11 +158,24 @@ export class EventPublisher {
         'publish',
       );
       // basic.return precedes the confirm for an unroutable mandatory publish.
-      if (token && this.returned.has(token))
-        throw new Error('RabbitMQ message has no matching queue');
+      const returned = token ? this.returned.get(token) : undefined;
+      if (returned) {
+        throw new UnroutableMessageError({
+          exchange,
+          routingKey,
+          replyCode: returned.replyCode,
+          replyText: returned.replyText,
+        });
+      }
     } catch (error) {
-      // Discard buffered publishes on timeout/failure, as with legacy clients.
-      if (this.channel === channel) await this.close();
+      // Unroutable mandatory returns are already settled on a healthy channel;
+      // only close on transport/timeout failures to discard buffered publishes.
+      if (
+        !(error instanceof UnroutableMessageError) &&
+        this.channel === channel
+      ) {
+        await this.close();
+      }
       throw error;
     } finally {
       if (token) {

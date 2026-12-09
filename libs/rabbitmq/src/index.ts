@@ -2,6 +2,7 @@ export { RabbitMQModule } from './lib/rabbitmq.module';
 export {
   RabbitMQService,
   type PublishEventOptions,
+  type PublishCommandOptions,
 } from './lib/rabbitmq.service';
 export { startRabbitMQ } from './lib/bootstrap';
 export {
@@ -12,11 +13,27 @@ export {
 
 export {
   EVENT_VERSION_HEADER,
+  eventRoutingKey,
   type ActivityBlock,
   type ApprovalBlock,
   type EventActor,
   type RmqEvent,
 } from './lib/event';
+export {
+  COMMAND_HEADER,
+  COMMAND_VERSION_HEADER,
+  COMMAND_EXTRA,
+  CONSUMED_COMMAND_EXTRA,
+  COMMAND_PATTERN_REGEX,
+  CommandPattern,
+  getCommandPatternDecoratorCount,
+  commandPattern,
+  isValidCommandPattern,
+  UnroutableCommandError,
+  isUnroutableCommandError,
+  type UnroutableCommandErrorDetails,
+  type RmqCommand,
+} from './lib/command';
 export {
   ANY_EVENT_EXTRA,
   ANY_EVENT_PATTERN,

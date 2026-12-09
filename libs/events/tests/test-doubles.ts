@@ -15,6 +15,8 @@ export interface FakeOutboxDoc {
   _id: string;
   seq?: Types.ObjectId;
   source: string;
+  kind?: 'event' | 'command';
+  destination?: string;
   routingKey: string;
   envelope: Record<string, unknown>;
   status: 'pending' | 'published';
@@ -122,6 +124,7 @@ function matchesFilter(doc: Record<string, any>, filter: Record<string, any>): b
     }
     const value = doc[key];
     if (cond && typeof cond === 'object' && !(cond instanceof Date) && !Array.isArray(cond)) {
+      if ('$exists' in cond && (value !== undefined) !== cond.$exists) return false;
       if ('$lte' in cond) {
         if (value == null || value > cond.$lte) return false;
       }
@@ -137,7 +140,7 @@ function matchesFilter(doc: Record<string, any>, filter: Record<string, any>): b
       if ('$ne' in cond) {
         if (value === cond.$ne) return false;
       }
-    } else if (value !== cond) {
+    } else if (value !== cond && !(value === undefined && cond === null)) {
       return false;
     }
   }
@@ -172,6 +175,10 @@ export class InMemoryOutboxCollection {
     spec: Record<string, number>;
     options?: Record<string, unknown>;
   }> = [];
+
+  async distinct(field: string, filter: Record<string, any>): Promise<unknown[]> {
+    return [...new Set(this.docs.filter(doc => matchesFilter(doc, filter)).map(doc => (doc as any)[field]))];
+  }
 
   async createIndex(
     spec: Record<string, number>,

@@ -32,6 +32,9 @@ import {
   type InboxRecord,
   type ResolvedEventConsumeOptions,
 } from './contracts';
+import { getConsumedCommandMetadata, type ConsumedCommandMetadata } from './consumed-command';
+import { COMMAND_PATTERN } from './outgoing-command';
+import type { ConsumedCommandEnvelope } from './contracts';
 import { cloneApprovalBlock, validateConsumedEventData } from './validate-data';
 
 class DuplicateEventError extends Error {
@@ -119,7 +122,7 @@ export class EventConsumeRuntime {
 
   async execute(
     ctx: ExecutionContext,
-    meta: ConsumedEventMetadata,
+    meta: ConsumedEventMetadata | ConsumedCommandMetadata,
     next: CallHandler,
   ): Promise<unknown> {
     return this.executeInternal(ctx, meta, next);
@@ -134,7 +137,7 @@ export class EventConsumeRuntime {
 
   private async executeInternal(
     ctx: ExecutionContext,
-    meta: ConsumedEventMetadata | undefined,
+    meta: ConsumedEventMetadata | ConsumedCommandMetadata | undefined,
     next: CallHandler,
   ): Promise<unknown> {
     const raw = ctx.switchToRpc().getData<unknown>();
@@ -143,6 +146,7 @@ export class EventConsumeRuntime {
     }
 
     const envelope = raw as Record<string, unknown>;
+    const commandMeta = meta && 'command' in meta ? meta : undefined;
 
     // 1. Version check before payload validation or DB work.
     if (meta) {
@@ -159,8 +163,9 @@ export class EventConsumeRuntime {
 
     if (
       !isNonEmptyString(envelope.id) ||
-      !isNonEmptyString(envelope.type) ||
-      !isNonEmptyString(envelope.action) ||
+      (commandMeta
+        ? (envelope.pattern !== commandMeta.pattern || typeof envelope.pattern !== 'string' || !COMMAND_PATTERN.test(envelope.pattern) || envelope.target !== this.consumer)
+        : (!isNonEmptyString(envelope.type) || !isNonEmptyString(envelope.action))) ||
       typeof envelope.source !== 'string' ||
       typeof envelope.occurredAt !== 'string' ||
       !isNonEmptyString(envelope.correlationId) ||
@@ -214,10 +219,11 @@ export class EventConsumeRuntime {
           : (envelope.approval as ApprovalBlock)
         : undefined;
 
-    const consumedEnvelope: ConsumedEnvelope = {
+    const consumedEnvelope: ConsumedEnvelope | ConsumedCommandEnvelope = {
       id: envelope.id,
-      type: envelope.type,
-      action: envelope.action,
+      ...(commandMeta
+        ? { pattern: commandMeta.pattern, target: this.consumer }
+        : { type: envelope.type as string, action: envelope.action as string }),
       version: envelope.version as number,
       source: envelope.source,
       occurredAt: envelope.occurredAt,
@@ -236,9 +242,7 @@ export class EventConsumeRuntime {
 
     const uow = this.resolveUnitOfWork();
     const inboxCollection = this.resolveInboxCollection();
-    const routingKey = meta
-      ? `${meta.type}.${meta.action}`
-      : `${consumedEnvelope.type}.${consumedEnvelope.action}`;
+    const routingKey = commandMeta ? commandMeta.pattern : `${envelope.type}.${envelope.action}`;
 
     // 3. Propagate RequestContext (correlationId -> requestId, event.id -> causationId, actor -> actor).
     return RequestContext.run(
@@ -339,7 +343,7 @@ export class EventConsumeInterceptor implements NestInterceptor {
   intercept(ctx: ExecutionContext, next: CallHandler): Observable<unknown> {
     if (ctx.getType() !== 'rpc') return next.handle();
     const handler = ctx.getHandler();
-    const meta = getConsumedEventMetadata(handler);
+    const meta = getConsumedCommandMetadata(handler) ?? getConsumedEventMetadata(handler);
     if (meta) {
       return defer(() => this.runtime.execute(ctx, meta, next));
     }

@@ -5,6 +5,7 @@ export interface DeadLetterTopology {
   dlq: string;
   exchange?: string;
   retryDelaysMs?: readonly number[];
+  declareRetryQueues?: boolean;
 }
 
 export function retryQueueName(queue: string, delay: number): string {
@@ -36,7 +37,7 @@ export async function declareTopology(
   await channel.assertQueue(topology.dlq, { durable: true });
   await channel.bindQueue(topology.dlq, topology.dlx, queue);
   await channel.assertQueue(queue, queueOptions(queue, topology.dlx));
-  if (topology.exchange) {
+  if (topology.exchange || topology.declareRetryQueues) {
     for (const delay of topology.retryDelaysMs ?? []) {
       await channel.assertQueue(retryQueueName(queue, delay), {
         durable: true,

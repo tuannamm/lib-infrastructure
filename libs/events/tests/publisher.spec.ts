@@ -113,6 +113,23 @@ describe('OutboxEventPublisher (CQRS IEventPublisher)', () => {
     return { app, eventBus, uow, collection, received, TaskCompletedEvent };
   }
 
+  it('rejects an invalid envelope before enlistment and allows later valid events', async () => {
+    const { app, eventBus, uow, collection, received, TaskCompletedEvent } = await createHarness();
+    try {
+      const enlist = jest.spyOn(uow, 'beforeCommit');
+      await expect(RequestContext.run({ causationId: 'cause' }, () => uow.run(async () => {
+        const event = new TaskCompletedEvent({ taskId: 'invalid', projectId: 'project' });
+        expect(() => eventBus.publish(event)).toThrow(EventValidationError);
+      }))).resolves.toBeUndefined();
+      expect(enlist).not.toHaveBeenCalled();
+      expect(collection.docs).toHaveLength(0);
+      expect(received).toHaveLength(0);
+      await uow.run(async () => eventBus.publish(new TaskCompletedEvent({ taskId: 'valid', projectId: 'project' })));
+      expect(collection.docs).toHaveLength(1);
+      expect(received).toHaveLength(1);
+    } finally { await app.close(); }
+  });
+
   it('dispatches unregistered plain and BaseEvent subclasses locally without transaction or outbox', async () => {
     const { app, eventBus, collection, received } = await createHarness();
     try {

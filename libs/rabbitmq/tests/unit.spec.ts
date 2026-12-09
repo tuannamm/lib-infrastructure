@@ -1316,3 +1316,569 @@ test('@AnyEvent() enforces at most one handler per service, does not auto-bind, 
   assert.equal(noAny.calls[0][4].headers['x-failure-reason'], 'invalid-event');
   assert.deepEqual(noAny.calls[1], ['ack']);
 });
+
+const command = () => ({
+  id: 'aa6b555e-67bd-4c18-8ee9-1747c1dc2d51',
+  pattern: 'approval.create_request',
+  version: 1,
+  source: 'w-resource-management',
+  target: 'w-manage-approval',
+  occurredAt: '2026-12-09T03:00:00.000Z',
+  correlationId: 'req-cmd-123',
+  actor: { type: 'user', id: 'user-1' },
+  data: { subjectId: 'sub-1', label: 'Timesheet W49' },
+});
+
+test('validates command envelope and rejects invalid fields', () => {
+  const { commandPattern } = require('../src');
+  assert.equal(commandPattern(command()), 'approval.create_request');
+  assert.equal(
+    commandPattern({
+      ...command(),
+      pattern: 'billing.invoice.issue_v2',
+      version: 2,
+      causationId: 'bb6b555e-67bd-4c18-8ee9-1747c1dc2d51',
+    }),
+    'billing.invoice.issue_v2',
+  );
+  for (const invalid of [
+    null,
+    [],
+    {},
+    { ...command(), id: 'not-a-uuid' },
+    { ...command(), pattern: 'single' },
+    { ...command(), pattern: 'approval.create-request' },
+    { ...command(), pattern: 'Approval.create' },
+    { ...command(), pattern: 'approval.*' },
+    { ...command(), pattern: `a.${'b'.repeat(254)}` },
+    { ...command(), version: undefined },
+    { ...command(), version: 0 },
+    { ...command(), version: -1 },
+    { ...command(), version: 1.5 },
+    { ...command(), version: '1' },
+    { ...command(), source: '' },
+    { ...command(), source: '   ' },
+    { ...command(), target: '' },
+    { ...command(), target: '   ' },
+    { ...command(), target: 'bad\ntarget' },
+    { ...command(), occurredAt: '2026-02-31T00:00:00.000Z' },
+    { ...command(), occurredAt: 'not-a-date' },
+    { ...command(), correlationId: '' },
+    { ...command(), causationId: 'not-a-uuid' },
+    { ...command(), actor: { type: 'admin', id: 'u-1' } },
+    { ...command(), data: undefined },
+  ]) {
+    assert.throws(() => commandPattern(invalid), /command/i);
+  }
+});
+
+test('publishCommand sends mandatory persistent command on default exchange with required headers and queue override', async () => {
+  const { COMMAND_HEADER, COMMAND_VERSION_HEADER } = require('../src');
+  // Works even without RABBITMQ_EXCHANGE configured
+  const service = new RabbitMQService(config());
+  const calls = [];
+  service.eventPublisher.publish = async (...args) => calls.push(args);
+
+  const cmd = command();
+  await service.publishCommand(cmd);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], '');
+  assert.equal(calls[0][1], 'w-manage-approval');
+  assert.deepEqual(JSON.parse(calls[0][2].toString()), {
+    pattern: 'approval.create_request',
+    data: cmd,
+  });
+  assert.equal(calls[0][3].contentType, 'application/json');
+  assert.equal(calls[0][3].messageId, cmd.id);
+  assert.equal(calls[0][3].correlationId, cmd.correlationId);
+  assert.equal(calls[0][3].mandatory, true);
+  assert.equal(calls[0][3].headers[COMMAND_HEADER], 1);
+  assert.equal(calls[0][3].headers[COMMAND_VERSION_HEADER], 1);
+
+  await service.publishCommand(cmd, { queue: 'approval-app1' });
+  assert.equal(calls[1][0], '');
+  assert.equal(calls[1][1], 'approval-app1');
+
+  await assert.rejects(
+    service.publishCommand(cmd, { queue: '' }),
+    /RABBITMQ_QUEUE/,
+  );
+  await assert.rejects(
+    service.publishCommand(cmd, { queue: 'amq.reserved' }),
+    /RABBITMQ_QUEUE/,
+  );
+  await assert.rejects(
+    service.publishCommand({ ...cmd, version: 0 }),
+    /command/i,
+  );
+
+  await service.onApplicationShutdown();
+  await assert.rejects(service.publishCommand(cmd), /shutting down/);
+});
+
+test('publishCommand correlates basic.return per publish into UnroutableCommandError without closing channel', async () => {
+  const {
+    UnroutableCommandError,
+    isUnroutableCommandError,
+  } = require('../src');
+  const amqpConnMgr = require('amqp-connection-manager');
+  const fakeConnection = new EventEmitter();
+  const fakeRaw = new EventEmitter();
+  let closeCount = 0;
+  const fakeChannel = Object.assign(new EventEmitter(), {
+    close: async () => {
+      closeCount++;
+    },
+    publish: async (exchange, routingKey, content, opts) => {
+      if (routingKey === 'missing-queue') {
+        // Broker emits basic.return before confirming publish.
+        fakeRaw.emit('return', {
+          content,
+          fields: {
+            replyCode: 312,
+            replyText: 'NO_ROUTE',
+            exchange,
+            routingKey,
+          },
+          properties: { headers: opts.headers },
+        });
+      }
+      // Broker still confirms!
+      return true;
+    },
+  });
+  fakeConnection.close = async () => {
+    closeCount++;
+  };
+  fakeConnection.createChannel = ({ setup }) => {
+    void setup(fakeRaw);
+    return fakeChannel;
+  };
+
+  const origConnect = amqpConnMgr.connect;
+  amqpConnMgr.connect = () => fakeConnection;
+  const service = new RabbitMQService(config());
+  try {
+    const missingCmd = { ...command(), target: 'missing-queue' };
+    const existingCmd = {
+      ...command(),
+      id: 'cc6b555e-67bd-4c18-8ee9-1747c1dc2d51',
+      target: 'existing-queue',
+    };
+
+    const [missingResult, existingResult] = await Promise.allSettled([
+      service.publishCommand(missingCmd),
+      service.publishCommand(existingCmd),
+    ]);
+
+    assert.equal(missingResult.status, 'rejected');
+    assert.ok(missingResult.reason instanceof UnroutableCommandError);
+    assert.equal(isUnroutableCommandError(missingResult.reason), true);
+    assert.equal(missingResult.reason.code, 'UNROUTABLE');
+    assert.equal(missingResult.reason.queue, 'missing-queue');
+    assert.equal(missingResult.reason.pattern, 'approval.create_request');
+    assert.equal(missingResult.reason.commandId, missingCmd.id);
+    assert.equal(missingResult.reason.replyCode, 312);
+    assert.equal(missingResult.reason.replyText, 'NO_ROUTE');
+    assert.equal(
+      toSafeErrorSummary(missingResult.reason).code,
+      'UNROUTABLE',
+    );
+    assert.equal(isUnroutableCommandError(new Error('other')), false);
+
+    // Concurrent publish to existing queue succeeded and channel stayed open.
+    assert.equal(existingResult.status, 'fulfilled');
+    assert.equal(closeCount, 0);
+  } finally {
+    await service.onApplicationShutdown();
+    amqpConnMgr.connect = origConnect;
+  }
+});
+
+test('command handler registration validates patterns, rejects conflicts, does not auto-bind, and declares retry queues when needed', async () => {
+  const {
+    COMMAND_EXTRA,
+    CONSUMED_COMMAND_EXTRA,
+    ANY_EVENT_EXTRA,
+    ANY_EVENT_PATTERN,
+    CommandPattern,
+    getCommandPatternDecoratorCount,
+  } = require('../src');
+
+  const server = new RabbitMQServer({ ...config(), exchange: 'pm.events' });
+  server.addHandler('approval.create_request', async () => undefined, true, {
+    [COMMAND_EXTRA]: true,
+  });
+  server.addHandler('invoice.issue', async () => undefined, true, {
+    [COMMAND_EXTRA]: true,
+    [CONSUMED_COMMAND_EXTRA]: true,
+  });
+  assert.deepEqual([...server.eventPatterns], []);
+
+  // Duplicate command pattern
+  assert.throws(
+    () =>
+      server.addHandler(
+        'approval.create_request',
+        async () => undefined,
+        true,
+        { [COMMAND_EXTRA]: true },
+      ),
+    /Duplicate/,
+  );
+  // Invalid pattern
+  assert.throws(
+    () =>
+      server.addHandler('badpattern', async () => undefined, true, {
+        [COMMAND_EXTRA]: true,
+      }),
+    /command/i,
+  );
+  // @MessagePattern cannot be a command handler
+  assert.throws(
+    () =>
+      server.addHandler('approval.cancel', async () => undefined, false, {
+        [COMMAND_EXTRA]: true,
+      }),
+    /command/i,
+  );
+  // @AnyEvent cannot be combined with command
+  assert.throws(
+    () =>
+      server.addHandler(ANY_EVENT_PATTERN, async () => undefined, true, {
+        [ANY_EVENT_EXTRA]: true,
+        [COMMAND_EXTRA]: true,
+      }),
+    /@AnyEvent/,
+  );
+
+  // CommandPattern decorator metadata helper
+  class SampleCtrl {
+    handle() {}
+  }
+  CommandPattern('approval.create_request')(
+    SampleCtrl.prototype,
+    'handle',
+    Object.getOwnPropertyDescriptor(SampleCtrl.prototype, 'handle'),
+  );
+  assert.equal(getCommandPatternDecoratorCount(SampleCtrl.prototype.handle), 1);
+
+  // declareTopology declares retry queues for queue-only command consumers when declareRetryQueues is true
+  const calls = [];
+  const channel = Object.fromEntries(
+    ['assertExchange', 'assertQueue', 'bindQueue'].map((method) => [
+      method,
+      async (...args) => calls.push([method, ...args]),
+    ]),
+  );
+  await declareTopology(channel, 'cmd-only', {
+    ...config(),
+    exchange: '',
+    retryDelaysMs: [200, 400],
+    declareRetryQueues: true,
+  });
+  const tiers = calls.filter(
+    (call) => call[0] === 'assertQueue' && call[1].includes('.retry.'),
+  );
+  assert.equal(tiers.length, 2);
+  assert.equal(tiers[0][1], 'cmd-only.retry.200ms');
+  assert.equal(tiers[1][1], 'cmd-only.retry.400ms');
+});
+
+test('server classifies commands, skips event routing-key check, supports retry returns, dead-letters invalid/unregistered commands, and isolates @AnyEvent and RPC', async () => {
+  const { Controller, Module } = require('@nestjs/common');
+  const { NestFactory } = require('@nestjs/core');
+  const {
+    EventPattern,
+    MessagePattern,
+    Payload,
+    RpcException,
+  } = require('@nestjs/microservices');
+  const {
+    AnyEvent,
+    CommandPattern,
+    COMMAND_HEADER,
+    COMMAND_VERSION_HEADER,
+    startRabbitMQ,
+  } = require('../src');
+
+  const cmdReceived = [];
+  const eventReceived = [];
+  const anyReceived = [];
+  const rpcReceived = [];
+
+  class MixedServiceController {
+    onCommand(cmd) {
+      cmdReceived.push(cmd);
+      if (cmd.data?.mode === 'retry') throw new Error('transient-cmd');
+      if (cmd.data?.mode === 'non-retryable')
+        throw new NonRetryableError('bad-cmd-data');
+      if (cmd.data?.mode === 'wrapped-nr')
+        throw new RpcException(new NonRetryableError('wrapped-bad-cmd'));
+    }
+    onEvent(evt) {
+      eventReceived.push(evt);
+    }
+    onAny(evt) {
+      anyReceived.push(evt);
+    }
+    onRpc(payload) {
+      rpcReceived.push(payload);
+      return { ok: true };
+    }
+  }
+  Controller()(MixedServiceController);
+  CommandPattern('approval.create_request')(
+    MixedServiceController.prototype,
+    'onCommand',
+    Object.getOwnPropertyDescriptor(
+      MixedServiceController.prototype,
+      'onCommand',
+    ),
+  );
+  Payload()(MixedServiceController.prototype, 'onCommand', 0);
+  EventPattern('task.assigned')(
+    MixedServiceController.prototype,
+    'onEvent',
+    Object.getOwnPropertyDescriptor(
+      MixedServiceController.prototype,
+      'onEvent',
+    ),
+  );
+  Payload()(MixedServiceController.prototype, 'onEvent', 0);
+  AnyEvent()(
+    MixedServiceController.prototype,
+    'onAny',
+    Object.getOwnPropertyDescriptor(MixedServiceController.prototype, 'onAny'),
+  );
+  Payload()(MixedServiceController.prototype, 'onAny', 0);
+  MessagePattern('approval.create_request')(
+    MixedServiceController.prototype,
+    'onRpc',
+    Object.getOwnPropertyDescriptor(MixedServiceController.prototype, 'onRpc'),
+  );
+  Payload()(MixedServiceController.prototype, 'onRpc', 0);
+
+  class MixedApp {}
+  Module({
+    imports: [
+      RabbitMQModule.forRoot({
+        ...config(),
+        exchange: 'pm.events',
+        retryDelaysMs: [5000, 30000],
+      }),
+    ],
+    controllers: [MixedServiceController],
+  })(MixedApp);
+
+  const app = await NestFactory.create(MixedApp, {
+    logger: false,
+    abortOnError: false,
+  });
+  const rabbit = app.get(RabbitMQService);
+  rabbit.server.listen = async (cb) => cb();
+  const published = [];
+  rabbit.server.eventPublisher.publish = async (...args) =>
+    published.push(args);
+
+  const makeChannel = () => {
+    const acks = [];
+    return {
+      acks,
+      ack: () => acks.push('ack'),
+      nack: () => acks.push('nack'),
+      close: async () => acks.push('close'),
+    };
+  };
+  const makeCmdMsg = (cmd, overrides = {}) => ({
+    content:
+      overrides.rawContent ??
+      Buffer.from(
+        JSON.stringify({
+          ...(overrides.packetId !== undefined
+            ? { id: overrides.packetId }
+            : {}),
+          pattern: overrides.packetPattern ?? cmd.pattern,
+          data: cmd,
+        }),
+      ),
+    fields: {
+      exchange: overrides.exchange ?? '',
+      routingKey: overrides.routingKey ?? 'unit-test',
+    },
+    properties: {
+      messageId: cmd.id,
+      correlationId: cmd.correlationId,
+      headers: overrides.headers ?? {
+        [COMMAND_HEADER]: 1,
+        [COMMAND_VERSION_HEADER]: cmd.version,
+      },
+    },
+  });
+
+  try {
+    await app.init();
+    await startRabbitMQ(app);
+
+    // 1. Valid command with routingKey = queue name (not pattern) succeeds
+    const okCmd = command();
+    const ch1 = makeChannel();
+    await rabbit.server.handleMessage(makeCmdMsg(okCmd), ch1);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(cmdReceived.length, 1);
+    assert.deepEqual(cmdReceived[0], okCmd);
+    assert.equal(anyReceived.length, 0);
+    assert.equal(rpcReceived.length, 0);
+    assert.deepEqual(ch1.acks, ['ack']);
+
+    // 2. Command returning from retry tier passes validation
+    const retriedCmd = {
+      ...command(),
+      id: 'dd6b555e-67bd-4c18-8ee9-1747c1dc2d51',
+    };
+    const ch2 = makeChannel();
+    await rabbit.server.handleMessage(
+      makeCmdMsg(retriedCmd, {
+        headers: {
+          [COMMAND_HEADER]: 1,
+          [COMMAND_VERSION_HEADER]: 1,
+          'x-retry-count': 1,
+          'x-origin-queue': 'unit-test',
+          'x-original-routing-key': 'unit-test',
+          'x-original-exchange': '',
+        },
+      }),
+      ch2,
+    );
+    await new Promise((r) => setImmediate(r));
+    assert.equal(cmdReceived.length, 2);
+    assert.deepEqual(cmdReceived[1], retriedCmd);
+    assert.deepEqual(ch2.acks, ['ack']);
+
+    // 3. Unregistered command pattern -> DLQ invalid-command, NEVER @AnyEvent
+    const unknownCmd = { ...command(), pattern: 'approval.unknown_cmd' };
+    const ch3 = makeChannel();
+    await rabbit.server.handleMessage(makeCmdMsg(unknownCmd), ch3);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(cmdReceived.length, 2);
+    assert.equal(anyReceived.length, 0);
+    assert.equal(published.at(-1)[0], 'unit-test.dlx');
+    assert.equal(published.at(-1)[1], 'unit-test');
+    assert.equal(
+      published.at(-1)[3].headers['x-failure-reason'],
+      'invalid-command',
+    );
+    assert.equal(published.at(-1)[3].headers[COMMAND_HEADER], 1);
+    assert.deepEqual(ch3.acks, ['ack']);
+
+    // 4. Malformed / tampered command messages -> DLQ invalid-command, NEVER @AnyEvent
+    const invalidCases = [
+      makeCmdMsg(okCmd, { rawContent: Buffer.from('not json') }),
+      makeCmdMsg(okCmd, { packetId: 'rpc-id' }),
+      makeCmdMsg(okCmd, { packetPattern: 'approval.other' }),
+      makeCmdMsg(okCmd, { exchange: 'pm.events' }),
+      makeCmdMsg(okCmd, {
+        headers: { [COMMAND_HEADER]: '1', [COMMAND_VERSION_HEADER]: 1 },
+      }),
+      makeCmdMsg(okCmd, {
+        headers: {
+          [COMMAND_HEADER]: 1,
+          [EVENT_HEADER]: 1,
+          [COMMAND_VERSION_HEADER]: 1,
+        },
+      }),
+      makeCmdMsg(okCmd, {
+        headers: { [COMMAND_HEADER]: 1, [COMMAND_VERSION_HEADER]: 99 },
+      }),
+      makeCmdMsg(okCmd, {
+        headers: {
+          [COMMAND_HEADER]: 1,
+          [COMMAND_VERSION_HEADER]: 1,
+          'x-retry-count': 1,
+          'x-origin-queue': 'other-queue',
+        },
+      }),
+      makeCmdMsg({ ...okCmd, target: '' }),
+    ];
+    for (const badMsg of invalidCases) {
+      const ch = makeChannel();
+      await rabbit.server.handleMessage(badMsg, ch);
+      await new Promise((r) => setImmediate(r));
+      assert.equal(published.at(-1)[0], 'unit-test.dlx');
+      assert.equal(
+        published.at(-1)[3].headers['x-failure-reason'],
+        'invalid-command',
+      );
+      assert.deepEqual(ch.acks, ['ack']);
+    }
+    assert.equal(anyReceived.length, 0);
+
+    // 5. Retryable command error -> first retry tier with x-rmq-command: 1
+    const retryCmd = { ...command(), data: { mode: 'retry' } };
+    const chRetry = makeChannel();
+    await rabbit.server.handleMessage(makeCmdMsg(retryCmd), chRetry);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(published.at(-1)[0], '');
+    assert.equal(published.at(-1)[1], 'unit-test.retry.5s');
+    assert.equal(published.at(-1)[3].headers[COMMAND_HEADER], 1);
+    assert.equal(published.at(-1)[3].headers[COMMAND_VERSION_HEADER], 1);
+    assert.equal(published.at(-1)[3].headers['x-retry-count'], 1);
+    assert.equal(published.at(-1)[3].headers['x-origin-queue'], 'unit-test');
+    assert.deepEqual(chRetry.acks, ['ack']);
+
+    // 6. Exhausted retry count -> DLQ attempts-exhausted
+    const chExhausted = makeChannel();
+    await rabbit.server.handleMessage(
+      makeCmdMsg(retryCmd, {
+        headers: {
+          [COMMAND_HEADER]: 1,
+          [COMMAND_VERSION_HEADER]: 1,
+          'x-retry-count': 2,
+          'x-origin-queue': 'unit-test',
+        },
+      }),
+      chExhausted,
+    );
+    await new Promise((r) => setImmediate(r));
+    assert.equal(published.at(-1)[0], 'unit-test.dlx');
+    assert.equal(
+      published.at(-1)[3].headers['x-failure-reason'],
+      'attempts-exhausted',
+    );
+    assert.equal(published.at(-1)[3].headers['x-retry-count'], 2);
+    assert.deepEqual(chExhausted.acks, ['ack']);
+
+    // 7. NonRetryableError (direct & RpcException-wrapped) -> DLQ non-retryable immediately
+    for (const mode of ['non-retryable', 'wrapped-nr']) {
+      const nrCmd = { ...command(), data: { mode } };
+      const chNr = makeChannel();
+      await rabbit.server.handleMessage(makeCmdMsg(nrCmd), chNr);
+      await new Promise((r) => setImmediate(r));
+      assert.equal(published.at(-1)[0], 'unit-test.dlx');
+      assert.equal(
+        published.at(-1)[3].headers['x-failure-reason'],
+        'non-retryable',
+      );
+      assert.equal(published.at(-1)[3].headers['x-retry-count'], 0);
+      assert.deepEqual(chNr.acks, ['ack']);
+    }
+
+    // 8. Normal exchange event and @AnyEvent still work unchanged
+    const chEvt = makeChannel();
+    await rabbit.server.handleMessage(
+      {
+        content: Buffer.from(
+          JSON.stringify({ pattern: 'task.assigned', data: event() }),
+        ),
+        fields: { exchange: 'pm.events', routingKey: 'task.assigned' },
+        properties: { messageId: event().id, headers: {} },
+      },
+      chEvt,
+    );
+    await new Promise((r) => setImmediate(r));
+    assert.equal(eventReceived.length, 1);
+    assert.deepEqual(chEvt.acks, ['ack']);
+  } finally {
+    await app.close();
+  }
+});

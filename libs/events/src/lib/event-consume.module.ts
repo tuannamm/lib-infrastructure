@@ -30,6 +30,8 @@ import {
   resolveEventConsumeOptions,
   type EventConsumeModuleOptions,
 } from './contracts';
+import { getConsumedCommandMetadata } from './consumed-command';
+import { validateCommandMetadata } from './outgoing-command';
 import { EventConsumeRuntime } from './event-consume.interceptor';
 
 function getPrototype(target: unknown): object | null {
@@ -98,7 +100,12 @@ function validateDiscoveredConsumedEvents(
       if (!handler || typeof handler !== 'function') continue;
 
       const handlerLabel = `${className}.${methodName}`;
+      const command = getConsumedCommandMetadata(handler);
       const meta = getConsumedEventMetadata(handler);
+      if (command) {
+        issues.push(...validateCommandMetadata(command).map(issue => issue + ' on ' + handlerLabel));
+        if (meta || getConsumedAnyEventCount(handler) || getAnyEventDecoratorCount(handler)) issues.push('ConsumedCommand cannot be combined with event decorators on ' + handlerLabel);
+      }
       const consumedAnyCount = getConsumedAnyEventCount(handler);
       const rawAnyCount = getAnyEventDecoratorCount(handler);
 

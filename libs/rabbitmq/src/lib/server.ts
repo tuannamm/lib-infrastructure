@@ -35,6 +35,15 @@ import {
   ANY_EVENT_PATTERN,
   CONSUMED_ANY_EVENT_EXTRA,
 } from './any-event';
+import {
+  commandPattern,
+  COMMAND_DIRECT_EXTRA,
+  COMMAND_EXTRA,
+  COMMAND_HEADER,
+  COMMAND_VERSION_HEADER,
+  CONSUMED_COMMAND_EXTRA,
+  isValidCommandPattern,
+} from './command';
 
 export class RabbitMQConfigurationError extends Error {
   constructor(message: string) {
@@ -56,10 +65,15 @@ export class RabbitMQServer extends ServerRMQ {
   private readonly consumerTag = `rabbitmq-${randomUUID()}`;
   private listening?: Promise<void>;
   private readonly eventPatterns = new Set<string>();
+  private readonly commandHandlers = new Map<string, MessageHandler>();
   private anyEventHandler?: MessageHandler;
   private readonly events = new WeakMap<
     object,
     { count: number; key: string }
+  >();
+  private readonly commands = new WeakMap<
+    object,
+    { count: number; pattern: string }
   >();
 
   constructor(
@@ -114,7 +128,10 @@ export class RabbitMQServer extends ServerRMQ {
       this.closedChannels.add(channel);
       if (this.rawChannel === channel) this.ready = false;
     });
-    await declareTopology(channel, this.config.queue, this.config);
+    await declareTopology(channel, this.config.queue, {
+      ...this.config,
+      declareRetryQueues: this.commandHandlers.size > 0,
+    });
     if (this.config.exchange) {
       await channel.assertExchange(this.config.exchange, 'topic', {
         durable: true,
@@ -162,6 +179,53 @@ export class RabbitMQServer extends ServerRMQ {
     extras?: Record<string, any>,
   ): void {
     const isAnyEvent = Boolean(extras?.[ANY_EVENT_EXTRA]);
+    const isCommand = Boolean(extras?.[COMMAND_EXTRA]);
+    if (isAnyEvent && isCommand) {
+      throw new RabbitMQConfigurationError(
+        '@AnyEvent() cannot be combined with command handlers',
+      );
+    }
+    if (isCommand) {
+      if (
+        extras?.[COMMAND_DIRECT_EXTRA] &&
+        extras?.[CONSUMED_COMMAND_EXTRA]
+      ) {
+        throw new RabbitMQConfigurationError(
+          '@CommandPattern() cannot be combined with @ConsumedCommand()',
+        );
+      }
+      if (!isEventHandler) {
+        throw new RabbitMQConfigurationError(
+          'RabbitMQ command handlers must be registered as event handlers, not @MessagePattern()',
+        );
+      }
+      if (!isValidCommandPattern(pattern)) {
+        throw new RabbitMQConfigurationError(
+          'RabbitMQ command handlers require a valid dot-separated snake_case pattern',
+        );
+      }
+      if (this.commandHandlers.has(pattern)) {
+        throw new RabbitMQConfigurationError(
+          'Duplicate RabbitMQ command handler pattern',
+        );
+      }
+      if (
+        !this.config.exchange &&
+        this.config.retryDelaysMs.some(
+          (delay) =>
+            Buffer.byteLength(retryQueueName(this.config.queue, delay)) > 255,
+        )
+      ) {
+        throw new RabbitMQConfigurationError(
+          'RabbitMQ retry queue name exceeds 255 bytes',
+        );
+      }
+      const wrapped = this.wrapHandler(callback);
+      wrapped.isEventHandler = true;
+      wrapped.extras = extras;
+      this.commandHandlers.set(pattern, wrapped);
+      return;
+    }
     if (isAnyEvent) {
       if (extras?.[ANY_EVENT_DIRECT_EXTRA] && extras?.[CONSUMED_ANY_EVENT_EXTRA]) {
         throw new RabbitMQConfigurationError(
@@ -218,6 +282,19 @@ export class RabbitMQServer extends ServerRMQ {
     context: RmqContext,
   ): Promise<any> {
     const message = context.getMessage() as object;
+    if (this.commands.has(message)) {
+      const handler = this.commandHandlers.get(pattern) ?? null;
+      if (handler) {
+        return Server.prototype.handleEvent.call(
+          this,
+          pattern,
+          packet,
+          context,
+          handler,
+        );
+      }
+      return;
+    }
     if (this.events.has(message)) {
       const exactHandler = this.eventPatterns.has(pattern)
         ? this.getHandlerByPattern(pattern)
@@ -242,6 +319,9 @@ export class RabbitMQServer extends ServerRMQ {
       return super.handleMessage(message, channel);
     }
     const headers = message.properties.headers ?? {};
+    if (headers[COMMAND_HEADER] !== undefined) {
+      return this.handleCommandMessage(message, channel, headers);
+    }
     const isExchangeEvent =
       this.config.exchange &&
       (message.fields.exchange === this.config.exchange ||
@@ -296,6 +376,71 @@ export class RabbitMQServer extends ServerRMQ {
     return super.handleMessage(message, channel);
   }
 
+  private async handleCommandMessage(
+    message: any,
+    channel: Channel,
+    headers: Record<string, any>,
+  ): Promise<void> {
+    let packet;
+    let pattern = '';
+    let count = 0;
+    try {
+      if (message.content.length > this.maxMessageSize) {
+        throw new Error('Oversized command');
+      }
+      if (headers[COMMAND_HEADER] !== 1 || headers[EVENT_HEADER] !== undefined) {
+        throw new Error('Invalid command headers');
+      }
+      if (message.fields?.exchange !== '') {
+        throw new Error('Invalid command exchange');
+      }
+      packet = JSON.parse(message.content.toString());
+      if (
+        !packet ||
+        typeof packet !== 'object' ||
+        Array.isArray(packet) ||
+        packet.id !== undefined
+      ) {
+        throw new Error('Invalid command packet');
+      }
+      pattern = commandPattern(packet.data);
+      count = headers[RETRY_HEADER] ?? 0;
+      if (
+        !Number.isSafeInteger(count) ||
+        count < 0 ||
+        (count > 0 && headers[ORIGIN_QUEUE_HEADER] !== this.config.queue) ||
+        (headers[ORIGIN_QUEUE_HEADER] !== undefined &&
+          headers[ORIGIN_QUEUE_HEADER] !== this.config.queue) ||
+        packet.pattern !== pattern ||
+        (headers[COMMAND_VERSION_HEADER] !== undefined &&
+          headers[COMMAND_VERSION_HEADER] !== packet.data.version) ||
+        !this.commandHandlers.has(pattern)
+      ) {
+        throw new Error('Invalid command routing or retry metadata');
+      }
+    } catch (error) {
+      this.commands.set(message, {
+        count: Number.isSafeInteger(count) && count >= 0 ? count : 0,
+        pattern,
+      });
+      this.active++;
+      try {
+        await this.settle(
+          new RmqContext([message, channel, pattern]),
+          false,
+          true,
+          error,
+        );
+      } finally {
+        this.active--;
+        if (this.active === 0) this.drained?.();
+      }
+      return;
+    }
+    this.commands.set(message, { count, pattern });
+    return super.handleMessage(message, channel);
+  }
+
   private async settle(
     context: RmqContext,
     success: boolean,
@@ -307,25 +452,33 @@ export class RabbitMQServer extends ServerRMQ {
     if (this.settled.has(message) || this.closedChannels.has(channel)) return;
     try {
       const event = this.events.get(message);
-      if (!success && event) {
+      const command = this.commands.get(message);
+      if (!success && (event || command)) {
+        const isCommand = Boolean(command);
+        const count = command ? command.count : event!.count;
         const nonRetryable = isNonRetryableError(error);
         const retry =
           !terminal &&
           !nonRetryable &&
-          event.count < this.config.retryDelaysMs.length;
+          count < this.config.retryDelaysMs.length;
         const headers = {
           ...message.properties.headers,
-          [EVENT_HEADER]: 1,
-          [RETRY_HEADER]: retry ? event.count + 1 : event.count,
+          ...(isCommand ? { [COMMAND_HEADER]: 1 } : { [EVENT_HEADER]: 1 }),
+          [RETRY_HEADER]: retry ? count + 1 : count,
           [ORIGIN_QUEUE_HEADER]: this.config.queue,
-          [ORIGINAL_KEY_HEADER]: event.key || message.fields.routingKey,
+          [ORIGINAL_KEY_HEADER]: isCommand
+            ? (message.properties.headers?.[ORIGINAL_KEY_HEADER] ??
+              message.fields.routingKey)
+            : event!.key || message.fields.routingKey,
           'x-original-exchange':
             message.properties.headers?.['x-original-exchange'] ??
             message.fields.exchange,
           ...(!retry
             ? {
                 'x-failure-reason': terminal
-                  ? 'invalid-event'
+                  ? isCommand
+                    ? 'invalid-command'
+                    : 'invalid-event'
                   : nonRetryable
                     ? 'non-retryable'
                     : 'attempts-exhausted',
@@ -338,7 +491,7 @@ export class RabbitMQServer extends ServerRMQ {
           retry
             ? retryQueueName(
                 this.config.queue,
-                this.config.retryDelaysMs[event.count]!,
+                this.config.retryDelaysMs[count]!,
               )
             : this.config.queue,
           message.content,

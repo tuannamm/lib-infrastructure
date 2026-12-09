@@ -22,17 +22,20 @@ import {
   OUTBOX_COLLECTION,
   OUTBOX_TTL_SECONDS,
   type OutboxRecord,
+  type CommandEnvelope,
+  type CommandTransport,
   type ResolvedEventPublishOptions,
 } from './contracts';
 import { EventRegistry } from './event-registry';
 import { formatOutboxError, OutboxSafeLogger } from './safe-error';
 
 interface EventTransport {
+  publishCommand?: CommandTransport['publishCommand'];
   publishEvent(event: RmqEvent, options?: PublishEventOptions): Promise<void>;
 }
 
 /**
- * Relay FIFO ordering per source:
+ * Relay FIFO ordering per (source, kind, destination):
  * 1. `createdAt` (millisecond precision assigned at registration) orders events
  *    chronologically across independent service instances.
  * 2. `seq` (per-process monotonic ObjectId) breaks same-millisecond ties within
@@ -142,6 +145,14 @@ export class OutboxRelayService
       { name: 'event_outbox_source_status_fifo' },
     );
     await collection.createIndex(
+      { source: 1, destination: 1, status: 1, createdAt: 1, seq: 1, _id: 1 },
+      { name: 'event_outbox_source_destination_status_fifo' },
+    );
+    await collection.createIndex(
+      { source: 1, kind: 1, destination: 1, status: 1, createdAt: 1, seq: 1, _id: 1 },
+      { name: 'event_outbox_source_kind_destination_status_fifo' },
+    );
+    await collection.createIndex(
       { publishedAt: 1 },
       {
         expireAfterSeconds: OUTBOX_TTL_SECONDS,
@@ -189,10 +200,48 @@ export class OutboxRelayService
     const transport = this.transport ?? this.resolveTransport();
     if (!transport) return 0;
 
+    let published = 0;
+    for (const kind of ['event', 'command'] as const) {
+      const kindFilter = kind === 'event'
+        ? { $or: [{ kind: 'event' as const }, { kind: { $exists: false } }] }
+        : { kind };
+      const destinations = await collection.distinct('destination', {
+        source: this.registry.source, status: 'pending', ...kindFilter,
+      });
+      // Missing destination on legacy event rows means the configured event exchange.
+      const partitions = new Set([
+        ...(kind === 'event' ? [this.options.exchange] : []),
+        ...destinations.filter((value): value is string => typeof value === 'string'),
+      ]);
+      for (const destination of partitions) {
+        if (this.stopping) return published;
+        published += await this.executePartition(kind, destination);
+      }
+    }
+    return published;
+  }
+
+  private async executePartition(kind: 'event' | 'command', destination: string): Promise<number> {
+    const collection = this.getOutboxCollection();
+    const transport = this.transport ?? this.resolveTransport();
+    if (!collection || !transport || this.stopping) return 0;
+    // Each OR branch has point bounds for kind and destination in the FIFO index.
+    // Merge old/new event rows in one sorted cursor so neither can overtake the other.
+    const kinds = kind === 'event'
+      ? [{ kind: 'event' as const }, { kind: { $exists: false } }]
+      : [{ kind }];
+    const destinations = kind === 'event' && destination === this.options.exchange
+      ? [{ destination }, { destination: { $exists: false } }]
+      : [{ destination }];
+    const partition = {
+      $or: kinds.flatMap(kindFilter =>
+        destinations.map(destinationFilter => ({ ...kindFilter, ...destinationFilter })),
+      ),
+    };
     const source = this.registry.source;
     const now = new Date();
     const head = await collection.findOne(
-      { source, status: 'pending' },
+      { source, status: 'pending', ...partition },
       { sort: FIFO_SORT },
     );
     if (!head) return 0;
@@ -236,6 +285,7 @@ export class OutboxRelayService
           source,
           status: 'pending',
           _id: { $ne: claimedHead._id },
+          ...partition,
         })
         .sort(FIFO_SORT)
         .limit(remainingCapacity)
@@ -337,10 +387,15 @@ export class OutboxRelayService
       }
 
       try {
-        await transport.publishEvent(owned.envelope, {
-          exchange: this.options.exchange,
-          mandatory: false,
-        });
+        if (owned.kind === 'command') {
+          if (!transport.publishCommand) throw new Error('Command transport is unavailable');
+          await transport.publishCommand(owned.envelope as CommandEnvelope, { queue: owned.destination ?? owned.routingKey });
+        } else {
+          await transport.publishEvent(owned.envelope as RmqEvent, {
+            exchange: owned.destination ?? this.options.exchange,
+            mandatory: false,
+          });
+        }
         const settleNow = new Date();
         const settled = await collection.updateOne(
           {

@@ -11,19 +11,31 @@ import {
   validateQueue,
   type ResolvedRabbitMQOptions,
 } from './options';
-import { EventPublisher } from './event-publisher';
+import { EventPublisher, UnroutableMessageError } from './event-publisher';
 import {
   eventRoutingKey,
   EVENT_HEADER,
   EVENT_VERSION_HEADER,
   type RmqEvent,
 } from './event';
+import {
+  commandPattern,
+  COMMAND_HEADER,
+  COMMAND_VERSION_HEADER,
+  UnroutableCommandError,
+  type RmqCommand,
+} from './command';
 import { RabbitMQClient } from './client';
 import { RabbitMQServer } from './server';
 
 export interface PublishEventOptions {
   exchange?: string;
   mandatory?: boolean;
+}
+
+export interface PublishCommandOptions {
+  /** Destination queue name; defaults to `command.target`. */
+  queue?: string;
 }
 
 @Injectable()
@@ -86,6 +98,49 @@ export class RabbitMQService
         headers,
       },
     );
+  }
+
+  /**
+   * Publishes a command to the default exchange `''` with `routingKey = queue`,
+   * `persistent: true`, `mandatory: true`, and publisher confirms.
+   * Throws `UnroutableCommandError` if the broker returns the message (even when confirmed).
+   */
+  async publishCommand(
+    command: RmqCommand,
+    options: PublishCommandOptions = {},
+  ): Promise<void> {
+    if (this.stopped) throw new Error('RabbitMQ is shutting down');
+    const pattern = commandPattern(command);
+    const queue = validateQueue(options.queue ?? command.target);
+    const headers: Record<string, unknown> = {
+      [COMMAND_HEADER]: 1,
+      [COMMAND_VERSION_HEADER]: command.version,
+    };
+    try {
+      await this.eventPublisher.publish(
+        '',
+        queue,
+        Buffer.from(JSON.stringify({ pattern, data: command })),
+        {
+          contentType: 'application/json',
+          messageId: command.id,
+          correlationId: command.correlationId,
+          mandatory: true,
+          headers,
+        },
+      );
+    } catch (error) {
+      if (error instanceof UnroutableMessageError) {
+        throw new UnroutableCommandError({
+          queue,
+          pattern,
+          commandId: command.id,
+          replyCode: error.replyCode,
+          replyText: error.replyText,
+        });
+      }
+      throw error;
+    }
   }
 
   async emit(queue: string, pattern: string, payload: unknown): Promise<void> {

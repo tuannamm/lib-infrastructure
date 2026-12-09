@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 
 export type SafeErrorCategory =
+  | 'unroutable'
   | 'broker_unavailable'
   | 'timeout'
   | 'channel_closed'
@@ -62,6 +63,7 @@ export const ALLOWED_ERROR_NAMES: ReadonlySet<string> = new Set([
   'TimeoutError',
   'SystemError',
   // AMQP / RabbitMQ driver error classes
+  'UnroutableCommandError',
   'IllegalOperationError',
   'AmqpError',
   'AMQPError',
@@ -87,6 +89,8 @@ export const ALLOWED_ERROR_NAMES: ReadonlySet<string> = new Set([
   'ValidationError',
   'CastError',
   // Own workspace library error classes
+  'CommandValidationError',
+  'CommandOutsideTransactionError',
   ...Object.keys(OWN_ERROR_CLASS_TO_REASON),
 ]);
 
@@ -303,6 +307,14 @@ function classifyErrorCategory(
   reason: SafeErrorReason | undefined,
   signalText: string,
 ): SafeErrorCategory {
+  if (
+    name === 'UnroutableCommandError' ||
+    code === 'UNROUTABLE' ||
+    code === 'NO_ROUTE' ||
+    code === 312
+  ) {
+    return 'unroutable';
+  }
   if (
     name === 'TimeoutError' ||
     name === 'MongoNetworkTimeoutError' ||
