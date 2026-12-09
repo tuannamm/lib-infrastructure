@@ -18,10 +18,7 @@ import {
 import { IsUUID } from 'class-validator';
 import { lastValueFrom, isObservable, of, throwError } from 'rxjs';
 import type { ClientSession } from 'mongoose';
-import {
-  findApprovalBlockIssues,
-  RequestContext,
-} from '@lib-infrastructure/core';
+import { RequestContext } from '@lib-infrastructure/core';
 import {
   getDatabaseConnectionToken,
   UnitOfWork,
@@ -38,7 +35,6 @@ import {
   EventConsumeModule,
   INBOX_COLLECTION,
   INBOX_TTL_SECONDS,
-  type ApprovalBlock,
   type ConsumedEnvelope,
   type InboxRecord,
 } from '../src';
@@ -913,7 +909,7 @@ describe('EventConsumeModule & @ConsumedEvent (unit)', () => {
       }
     });
 
-    it('delivers envelopes with malformed approval blocks to @ConsumedEvent handlers unchanged so unrelated consumers are unaffected', async () => {
+    it('ignores legacy approval fields on @ConsumedEvent envelopes', async () => {
       const { app, server, inbox, handled } = await createConsumerApp();
       try {
         const badReassign = makeEnvelope({
@@ -927,11 +923,8 @@ describe('EventConsumeModule & @ConsumedEvent (unit)', () => {
         await server.dispatchEvent('task.completed', badNull);
 
         expect(handled).toHaveLength(2);
-        expect(handled[0].event.approval).toEqual({
-          intent: 'reassign',
-          approvers: ['pm-1'],
-        });
-        expect(handled[1].event.approval).toBeNull();
+        expect(handled[0].event).not.toHaveProperty('approval');
+        expect(handled[1].event).not.toHaveProperty('approval');
         expect(inbox.docs).toHaveLength(2);
       } finally {
         await app.close();
@@ -1389,7 +1382,7 @@ describe('EventConsumeModule & @ConsumedEvent (unit)', () => {
       await validApp.close();
     });
 
-    it('runs the full inbox + RequestContext + UoW pipeline with raw data, approval block, dedupe, and rollback', async () => {
+    it('runs the full inbox + RequestContext + UoW pipeline with raw data, ignored legacy fields, dedupe, and rollback', async () => {
       const inbox = new InMemoryInboxCollection();
       const uow = new TransactionalFakeUnitOfWork((s) =>
         inbox.rollbackSession(s),
@@ -1439,7 +1432,7 @@ describe('EventConsumeModule & @ConsumedEvent (unit)', () => {
       await app.startAllMicroservices();
 
       try {
-        const approval: ApprovalBlock = {
+        const approval = {
           intent: 'request',
           subject: { type: 'timesheet', id: 'ts-1', label: 'Week 49' },
           scope: { projectId: 'proj-1', label: 'Apollo' },
@@ -1462,7 +1455,7 @@ describe('EventConsumeModule & @ConsumedEvent (unit)', () => {
           causationId: raw.id,
           actor: { type: 'user', id: 'emp-42' },
         });
-        expect(handled[0].event.approval).toEqual(approval);
+        expect(handled[0].event).not.toHaveProperty('approval');
         expect(handled[0].event.data).toEqual({
           arbitraryNested: { a: 1 },
           keepExtra: true,
@@ -1498,8 +1491,7 @@ describe('EventConsumeModule & @ConsumedEvent (unit)', () => {
         expect(inbox.docs).toHaveLength(1);
         shouldThrow = undefined;
 
-        // Malformed approval blocks still reach @ConsumedAnyEvent() so the worker
-        // can inspect them with findApprovalBlockIssues() itself.
+        // Legacy approval fields are ignored even when malformed.
         const badApprovalRaw = makeEnvelope({
           type: 'timesheet',
           action: 'submitted',
@@ -1508,13 +1500,7 @@ describe('EventConsumeModule & @ConsumedEvent (unit)', () => {
         });
         await server.dispatchEvent(ANY_EVENT_PATTERN, badApprovalRaw);
         expect(handled).toHaveLength(3);
-        expect(handled[2].event.approval).toEqual({
-          intent: 'reassign',
-          approvers: ['u-1'],
-        });
-        expect(
-          findApprovalBlockIssues(handled[2].event.approval).length,
-        ).toBeGreaterThan(0);
+        expect(handled[2].event).not.toHaveProperty('approval');
         expect(inbox.docs).toHaveLength(2);
 
         const badNullApprovalRaw = makeEnvelope({
@@ -1525,10 +1511,7 @@ describe('EventConsumeModule & @ConsumedEvent (unit)', () => {
         });
         await server.dispatchEvent(ANY_EVENT_PATTERN, badNullApprovalRaw);
         expect(handled).toHaveLength(4);
-        expect(handled[3].event.approval).toBeNull();
-        expect(
-          findApprovalBlockIssues(handled[3].event.approval).length,
-        ).toBeGreaterThan(0);
+        expect(handled[3].event).not.toHaveProperty('approval');
         expect(inbox.docs).toHaveLength(3);
 
         // Invalid envelopes -> NonRetryableError('invalid-data'), no UoW opened

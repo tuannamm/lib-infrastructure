@@ -15,7 +15,6 @@ export {
   EVENT_VERSION_HEADER,
   eventRoutingKey,
   type ActivityBlock,
-  type ApprovalBlock,
   type EventActor,
   type RmqEvent,
 } from './lib/event';

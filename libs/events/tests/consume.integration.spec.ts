@@ -231,6 +231,8 @@ describe('EventConsumeModule integration (real MongoDB replica set)', () => {
         const taskId = randomUUID();
         const projectId = randomUUID();
         const envelope1 = makeTaskCompletedEnvelope({
+          approval: { intent: 'reassign', approvers: ['legacy-manager'] },
+          futureMetadata: { ignored: true },
           data: {
             taskId,
             projectId,
@@ -243,6 +245,8 @@ describe('EventConsumeModule integration (real MongoDB replica set)', () => {
         await server.dispatchEvent('task.completed', envelope1);
 
         expect(receivedEvents).toHaveLength(1);
+        expect(receivedEvents[0]).not.toHaveProperty('approval');
+        expect(receivedEvents[0]).not.toHaveProperty('futureMetadata');
         expect(receivedEvents[0].data).toBeInstanceOf(TaskCompletedData);
         expect(receivedEvents[0].data.taskId).toBe(taskId);
         expect(receivedEvents[0].data.projectId).toBe(projectId);

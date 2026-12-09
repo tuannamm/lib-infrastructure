@@ -122,6 +122,23 @@ describe('OutboxRelayService', () => {
     return { app, relay: app.get(OutboxRelayService) };
   }
 
+  it('relays a legacy outbox envelope with an ignored approval field', async () => {
+    const collection = new InMemoryOutboxCollection();
+    const row = makeDoc({ _id: 'legacy-approval' });
+    Object.assign(row.envelope, { approval: { intent: 'reassign', approvers: null } });
+    collection.docs.push(row);
+    const publishEvent = jest.fn(async () => undefined);
+    const { app, relay } = await bootRelay({ collection, publishEvent });
+    try {
+      await relay.processBatch();
+      expect(publishEvent).toHaveBeenCalledTimes(1);
+      expect(publishEvent.mock.calls[0][0]).toMatchObject({ id: row._id });
+      expect(collection.docs[0].status).toBe('published');
+    } finally {
+      await app.close();
+    }
+  });
+
   it('isolates command/event namespaces with the same destination and preserves legacy/new event FIFO', async () => {
     const collection = new InMemoryOutboxCollection();
     const time = Date.now() - 1000;

@@ -32,7 +32,6 @@ export {
   OUTBOX_COLLECTION,
   OUTBOX_TTL_SECONDS,
   type ActivityBlock,
-  type ApprovalBlock,
   type ConsumedEnvelope,
   type EventActor,
   type EventConsumeModuleOptions,

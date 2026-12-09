@@ -7,11 +7,9 @@ import {
 import { ModuleRef } from '@nestjs/core';
 import {
   isValidActivityBlock,
-  isValidApprovalBlock,
   isValidEventActor,
   RequestContext,
   type ActivityBlock,
-  type ApprovalBlock,
 } from '@lib-infrastructure/core';
 import {
   UnitOfWork,
@@ -35,7 +33,7 @@ import {
 import { getConsumedCommandMetadata, type ConsumedCommandMetadata } from './consumed-command';
 import { COMMAND_PATTERN } from './outgoing-command';
 import type { ConsumedCommandEnvelope } from './contracts';
-import { cloneApprovalBlock, validateConsumedEventData } from './validate-data';
+import { validateConsumedEventData } from './validate-data';
 
 class DuplicateEventError extends Error {
   constructor() {
@@ -212,13 +210,6 @@ export class EventConsumeRuntime {
               : {}),
           }
         : undefined;
-    const approval: ApprovalBlock | undefined =
-      envelope.approval !== undefined
-        ? isValidApprovalBlock(envelope.approval)
-          ? cloneApprovalBlock(envelope.approval)
-          : (envelope.approval as ApprovalBlock)
-        : undefined;
-
     const consumedEnvelope: ConsumedEnvelope | ConsumedCommandEnvelope = {
       id: envelope.id,
       ...(commandMeta
@@ -233,7 +224,6 @@ export class EventConsumeRuntime {
         : {}),
       actor,
       ...(activity !== undefined ? { activity } : {}),
-      ...(approval !== undefined ? { approval } : {}),
       data: consumedData,
     };
 

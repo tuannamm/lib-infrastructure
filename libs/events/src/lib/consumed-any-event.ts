@@ -22,8 +22,8 @@ const PATTERN_HANDLER_METADATA = 'microservices:handler_type';
  * Runs the same consume pipeline as `@ConsumedEvent` (without class-validator
  * DTO transformation on `data`):
  * 1. Validates envelope fields (`id`, `type`, `action`, `version`, `source`,
- *    `occurredAt`, `correlationId`, `causationId?`, `actor`, `activity?`,
- *    `approval?`) and verifies `data` is a plain object (`Record<string, unknown>`),
+ *    `occurredAt`, `correlationId`, `causationId?`, `actor`, `activity?`) and verifies
+ *    `data` is a plain object (`Record<string, unknown>`),
  *    passing raw `data` to `@Payload() event: ConsumedEnvelope<Record<string, unknown>>`.
  * 2. Runs inside `RequestContext.run({ requestId: envelope.correlationId, causationId: envelope.id, actor: envelope.actor })`.
  * 3. Runs inside `UnitOfWork.run(...)`, atomically inserting an `event_inbox`

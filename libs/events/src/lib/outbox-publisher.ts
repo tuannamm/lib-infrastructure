@@ -15,7 +15,6 @@ import {
   EVENT_PUBLISH_OPTIONS,
   OUTBOX_COLLECTION,
   type ActivityBlock,
-  type ApprovalBlock,
   type EventActor,
   type EventEnvelope,
   type OutboxRecord,
@@ -29,7 +28,6 @@ import {
 } from './integration-event';
 import {
   validateActivityBlock,
-  validateApprovalBlock,
   validateEventData,
 } from './validate-data';
 
@@ -141,11 +139,6 @@ export class OutboxEventPublisher implements IEventPublisher<IEvent> {
       activity = validateActivityBlock(eventName, event.activity);
     }
 
-    let approval: ApprovalBlock | undefined;
-    if (meta.approval !== undefined || event.approval !== undefined) {
-      approval = validateApprovalBlock(eventName, event.approval);
-    }
-
     const envelope: EventEnvelope = {
       id: event.id,
       type: meta.type,
@@ -159,7 +152,6 @@ export class OutboxEventPublisher implements IEventPublisher<IEvent> {
         : {}),
       actor,
       ...(activity !== undefined ? { activity } : {}),
-      ...(approval !== undefined ? { approval } : {}),
       data: validatedData,
     };
 
