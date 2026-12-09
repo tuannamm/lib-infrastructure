@@ -1,0 +1,164 @@
+export type TestInfraService =
+  | 'mongo'
+  | 'rabbitmq'
+  | 'redis'
+  | 'keycloak'
+  | 'centrifugo';
+
+export type TestInfraMode = 'auto' | 'shared' | 'disposable';
+
+export interface SharedInfraConfig {
+  readonly host: string;
+  readonly mongoPort: number;
+  readonly mongoReplicaSet: string;
+  readonly mongoUri: string;
+  readonly rabbitmqPort: number;
+  readonly rabbitmqManagementPort: number;
+  readonly rabbitmqUser: string;
+  readonly rabbitmqPassword: string;
+  readonly rabbitmqUri: string;
+  readonly rabbitmqManagementUrl: string;
+  readonly redisPort: number;
+  readonly redisUri: string;
+  readonly keycloakPort: number;
+  readonly keycloakUrl: string;
+  readonly keycloakAdminUser: string;
+  readonly keycloakAdminPassword: string;
+  readonly centrifugoPort: number;
+  readonly centrifugoHttpUrl: string;
+  readonly centrifugoApiUrl: string;
+  readonly centrifugoWsUrl: string;
+  readonly centrifugoApiKey: string;
+  readonly centrifugoHmacSecret: string;
+}
+
+export interface AcquireTestInfraOptions {
+  readonly project: string;
+  readonly suite?: string;
+  readonly services: readonly TestInfraService[];
+  readonly mode?: TestInfraMode;
+  readonly timeoutMs?: number;
+  readonly mongo?: {
+    readonly image?: string;
+    readonly replicaSet?: string;
+  };
+  readonly centrifugo?: {
+    readonly jwksUrl?: string;
+    readonly issuer?: string;
+    readonly audience?: string;
+    readonly insecureSkipJwksSafetyCheck?: boolean;
+    readonly apiKey?: string;
+    readonly hmacSecret?: string;
+  };
+}
+
+export interface MongoScope {
+  readonly shared: boolean;
+  readonly baseUri: string;
+  readonly replicaSet: string;
+  readonly dbName: string;
+  readonly uri: string;
+  databaseName(subName?: string): string;
+  databaseUri(subName?: string): string;
+  trackDatabase(name: string): string;
+  readonly trackedDatabases: readonly string[];
+}
+
+export interface RabbitMQScope {
+  readonly shared: boolean;
+  readonly vhost: string;
+  readonly baseUri: string;
+  readonly uri: string;
+  readonly managementUrl: string;
+  readonly user: string;
+  readonly password: string;
+}
+
+export interface RedisScope {
+  readonly shared: boolean;
+  readonly uri: string;
+  readonly keyPrefix: string;
+  key(suffix: string): string;
+}
+
+export interface KeycloakScope {
+  readonly shared: boolean;
+  readonly url: string;
+  readonly adminUser: string;
+  readonly adminPassword: string;
+  readonly realmPrefix: string;
+  realmName(suffix?: string): string;
+  trackRealm(realm: string): string;
+}
+
+export interface CentrifugoScope {
+  readonly shared: boolean;
+  readonly httpUrl: string;
+  readonly apiUrl: string;
+  readonly wsUrl: string;
+  readonly apiKey: string;
+  readonly hmacSecret?: string;
+  readonly channelPrefix: string;
+  readonly namespacePrefix: string;
+  userChannel(userId: string): string;
+  channel(name: string): string;
+  trackChannel(ch: string): string;
+  signClientToken(
+    sub: string,
+    options?: {
+      readonly ttlSeconds?: number;
+      readonly channels?: readonly string[];
+    },
+  ): string;
+}
+
+export interface TestInfraScope {
+  readonly scopeId: string;
+  readonly mode: 'shared' | 'disposable' | 'mixed';
+  readonly mongo?: MongoScope;
+  readonly rabbitmq?: RabbitMQScope;
+  readonly redis?: RedisScope;
+  readonly keycloak?: KeycloakScope;
+  readonly centrifugo?: CentrifugoScope;
+  cleanup(): Promise<void>;
+}
+
+export const ALL_SERVICES: readonly TestInfraService[];
+
+export const SHARED_CONTAINERS: Readonly<Record<TestInfraService, string>>;
+
+export function getSharedInfraConfig(
+  env?: NodeJS.ProcessEnv,
+): SharedInfraConfig;
+
+export function isSharedServiceReady(
+  service: TestInfraService,
+  config?: SharedInfraConfig,
+  timeoutMs?: number,
+): Promise<boolean>;
+
+export function buildScopeId(
+  project: string,
+  suite?: string,
+  randomHex?: string,
+): string;
+
+export function buildMongoDbName(scopeId: string, subName?: string): string;
+
+export function withMongoDatabaseName(baseUri: string, dbName: string): string;
+
+export function withRabbitMQVhost(baseUri: string, vhost: string): string;
+
+export function acquireTestInfra(
+  options: AcquireTestInfraOptions,
+): Promise<TestInfraScope>;
+
+export function reapExpiredTestScopes(options?: {
+  readonly directory?: string;
+  readonly now?: number;
+}): Promise<{ removed: string[]; retained: string[] }>;
+
+export function withTestInfra<T>(
+  options: AcquireTestInfraOptions,
+  fn: (scope: TestInfraScope) => Promise<T>,
+): Promise<T>;

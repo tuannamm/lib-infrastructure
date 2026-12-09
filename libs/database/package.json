@@ -22,7 +22,7 @@
     "targets": {
       "test": {
         "dependsOn": [],
-        "cache": false
+        "cache": true
       },
       "test:integration": {
         "dependsOn": [],
@@ -37,7 +37,7 @@
   "scripts": {
     "lint": "oxlint src/ tests/",
     "test": "node -e \"require('@lib-infrastructure/jest-preset/run-jest')\" -- --config jest.config.cjs --runInBand",
-    "test:integration": "node -e \"require('@lib-infrastructure/jest-preset/run-jest')\" -- --config jest.integration.config.cjs --runInBand"
+    "test:integration": "node -e \"require('@lib-infrastructure/jest-preset/run-jest')\" -- --config jest.integration.config.cjs"
   },
   "engines": {
     "node": ">=24.9.0"

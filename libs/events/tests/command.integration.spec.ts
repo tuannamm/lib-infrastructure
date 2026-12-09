@@ -1,5 +1,4 @@
 import 'reflect-metadata';
-import { randomUUID } from 'node:crypto';
 import { Catch, Controller, Module } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { CqrsModule, EventBus } from '@nestjs/cqrs';
@@ -9,7 +8,7 @@ import type { Connection } from 'mongoose';
 import { isObservable, lastValueFrom, of, throwError } from 'rxjs';
 import { RequestContext } from '@lib-infrastructure/core';
 import { DatabaseModule, UnitOfWork, getDatabaseConnectionToken } from '@lib-infrastructure/database';
-import { startMongoReplicaSet, withDatabaseName, type MongoReplicaSetHandle } from '@lib-infrastructure/database/testing';
+import { acquireTestInfra, type TestInfraScope } from '@lib-infrastructure/jest-preset/test-infra';
 import { RabbitMQService, isNonRetryableError } from '@lib-infrastructure/rabbitmq';
 import {
   BaseCommand, BaseEvent, CommandBus, CommandValidationError, EventValidationError, CommandPublishModule, ConsumedCommand,
@@ -36,14 +35,16 @@ class TestServer extends Server implements CustomTransportStrategy {
   }
 }
 describe('command Mongo replica-set transactions', () => {
-  let mongo: MongoReplicaSetHandle;
+  let infra: TestInfraScope | undefined;
   const source = 'cm2-consumer';
   const previous = process.env.SERVICE_NAME;
-  beforeAll(async () => { mongo = await startMongoReplicaSet({ label: 'cm2-command' }); }, 120000);
+  beforeAll(async () => {
+    infra = await acquireTestInfra({ project: 'lib-events', suite: 'command', services: ['mongo'] });
+  }, 120000);
   afterAll(async () => {
-    await mongo?.stop();
     if (previous === undefined) delete process.env.SERVICE_NAME; else process.env.SERVICE_NAME = previous;
     resetDecoratedOutgoingCommands(); resetDecoratedIntegrationEvents();
+    await infra?.cleanup();
   });
   it('commits unawaited sends, rolls back business/outbox together, isolates destinations and deduplicates inbox', async () => {
     process.env.SERVICE_NAME = source;
@@ -77,7 +78,7 @@ describe('command Mongo replica-set transactions', () => {
     });
     @Module({
       imports: [
-        DatabaseModule.forRoot({ uri: withDatabaseName(mongo.uri, 'cm2_' + randomUUID().replaceAll('-', '')) }),
+        DatabaseModule.forRoot({ uri: infra!.mongo!.uri }),
         CqrsModule.forRoot(),
         EventPublishModule.forRoot({ relay: { intervalMs: 60000 } }),
         EventPublishModule.forFeature([Completed]),

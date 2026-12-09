@@ -1,11 +1,15 @@
 import 'reflect-metadata';
-import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { Injectable, Module, type INestApplication } from '@nestjs/common';
 import { CqrsModule, EventBus, EventsHandler, type IEventHandler } from '@nestjs/cqrs';
 import { Test } from '@nestjs/testing';
 import amqp from 'amqplib';
 import mongoose from 'mongoose';
+import {
+  acquireTestInfra,
+  withMongoDatabaseName,
+  type TestInfraScope,
+} from '@lib-infrastructure/jest-preset/test-infra';
 import type {
   BootOptions,
   BrokerMode,
@@ -30,167 +34,6 @@ import {
 } from './fixtures';
 
 const DOMAIN_COLLECTION = 'conformance_items';
-
-function docker(...args: string[]): string {
-  return execFileSync('docker', args, {
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-    timeout: 60_000,
-  }).trim();
-}
-
-function sessionLabel(): string {
-  return `ao.session=${process.env.AO_SESSION_ID || `local-jest-${process.pid}`}`;
-}
-
-async function startMongoReplicaSet(): Promise<{
-  uri: string;
-  container?: string;
-  dbName: string;
-}> {
-  const dbName = `events_conformance_${randomUUID().replaceAll('-', '')}`;
-  const existing =
-    process.env.EVENTS_TEST_MONGO_URI || process.env.DATABASE_TEST_MONGO_URI;
-  if (existing) {
-    return { uri: existing, dbName };
-  }
-
-  const container = docker(
-    'run',
-    '--detach',
-    '--rm',
-    '--label',
-    sessionLabel(),
-    '--publish',
-    '127.0.0.1::27017',
-    'mongo:7',
-    '--replSet',
-    'rs0',
-    '--bind_ip_all',
-  );
-
-  try {
-    const port = docker('port', container, '27017/tcp')
-      .match(/127\.0\.0\.1:(\d+)/)?.[1];
-    if (!port) {
-      throw new Error(`Unexpected MongoDB port mapping for ${container}`);
-    }
-
-    const deadline = Date.now() + 60_000;
-    while (true) {
-      try {
-        const out = docker(
-          'exec',
-          container,
-          'mongosh',
-          '--quiet',
-          '--eval',
-          'db.runCommand({ ping: 1 }).ok',
-        );
-        if (out.includes('1')) break;
-      } catch {
-        if (Date.now() >= deadline) {
-          throw new Error('MongoDB container did not accept connections');
-        }
-      }
-      await delay(250);
-    }
-
-    docker(
-      'exec',
-      container,
-      'mongosh',
-      '--quiet',
-      '--eval',
-      'try { rs.status(); } catch { rs.initiate({ _id: "rs0", members: [{ _id: 0, host: "127.0.0.1:27017" }] }); }',
-    );
-
-    while (true) {
-      try {
-        const primary = docker(
-          'exec',
-          container,
-          'mongosh',
-          '--quiet',
-          '--eval',
-          'String(rs.hello().isWritablePrimary)',
-        );
-        if (primary.trim() === 'true') break;
-      } catch {
-        // wait until primary election completes
-      }
-      if (Date.now() >= deadline) {
-        throw new Error('MongoDB replica set did not elect a PRIMARY');
-      }
-      await delay(250);
-    }
-
-    const uri = `mongodb://127.0.0.1:${port}/${dbName}?replicaSet=rs0&directConnection=true`;
-    return { uri, container, dbName };
-  } catch (error) {
-    try {
-      docker('rm', '--force', container);
-    } catch {
-      // best effort cleanup
-    }
-    throw error;
-  }
-}
-
-async function startRabbitMq(): Promise<{ uri: string; container?: string }> {
-  if (process.env.EVENTS_TEST_RABBITMQ_URI) {
-    return { uri: process.env.EVENTS_TEST_RABBITMQ_URI };
-  }
-
-  const container = docker(
-    'run',
-    '--detach',
-    '--rm',
-    '--label',
-    sessionLabel(),
-    '--publish',
-    '127.0.0.1::5672',
-    'rabbitmq:4-alpine',
-  );
-
-  try {
-    const port = docker('port', container, '5672/tcp')
-      .match(/127\.0\.0\.1:(\d+)/)?.[1];
-    if (!port) {
-      throw new Error(`Unexpected RabbitMQ port mapping for ${container}`);
-    }
-    const uri = `amqp://127.0.0.1:${port}`;
-    const deadline = Date.now() + 90_000;
-    while (true) {
-      try {
-        const conn = await amqp.connect(uri, { timeout: 2_000 });
-        await conn.close();
-        break;
-      } catch (error) {
-        if (Date.now() >= deadline) {
-          throw new Error(`RabbitMQ did not become ready: ${String(error)}`);
-        }
-        await delay(500);
-      }
-    }
-    return { uri, container };
-  } catch (error) {
-    try {
-      docker('rm', '--force', container);
-    } catch {
-      // best effort cleanup
-    }
-    throw error;
-  }
-}
-
-function appendDbNameToUri(uri: string, dbName: string): string {
-  const parsed = new URL(uri);
-  if (!parsed.pathname || parsed.pathname === '/') {
-    parsed.pathname = `/${dbName}`;
-  }
-  return parsed.toString();
-}
 
 function extractWireEnvelope(raw: Buffer): EventEnvelope {
   const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
@@ -295,20 +138,53 @@ export async function createRealAdapter(): Promise<EventPublishAdapter> {
     TimeEntrySubmittedForReviewEvent,
   ];
 
-  const mongo = await startMongoReplicaSet();
-  const rmq = await startRabbitMq();
-  const effectiveMongoUri = appendDbNameToUri(mongo.uri, mongo.dbName);
+  const existingMongo =
+    process.env.EVENTS_TEST_MONGO_URI || process.env.DATABASE_TEST_MONGO_URI;
+  const existingRmq = process.env.EVENTS_TEST_RABBITMQ_URI;
+  const neededServices: Array<'mongo' | 'rabbitmq'> = [];
+  if (!existingMongo) neededServices.push('mongo');
+  if (!existingRmq) neededServices.push('rabbitmq');
 
-  const adminConn = mongoose.createConnection(effectiveMongoUri, {
-    dbName: mongo.dbName,
-    serverSelectionTimeoutMS: 10_000,
-  });
-  await adminConn.asPromise();
+  const infra: TestInfraScope | undefined =
+    neededServices.length > 0
+      ? await acquireTestInfra({
+          project: 'lib-events',
+          suite: 'conformance',
+          services: neededServices,
+        })
+      : undefined;
 
-  const amqpConn = await amqp.connect(rmq.uri);
-  const amqpChannel = await amqpConn.createChannel();
-  amqpConn.on('error', () => undefined);
-  amqpChannel.on('error', () => undefined);
+  let effectiveMongoUri: string;
+  let dbName: string;
+  let rmqUri: string;
+  let adminConn: mongoose.Connection;
+  let amqpConn: amqp.ChannelModel;
+  let amqpChannel: amqp.Channel;
+
+  try {
+    if (existingMongo) {
+      dbName = `events_conformance_${randomUUID().replaceAll('-', '')}`;
+      effectiveMongoUri = withMongoDatabaseName(existingMongo, dbName);
+    } else {
+      dbName = infra!.mongo!.dbName;
+      effectiveMongoUri = infra!.mongo!.uri;
+    }
+    rmqUri = existingRmq ?? infra!.rabbitmq!.uri;
+
+    adminConn = mongoose.createConnection(effectiveMongoUri, {
+      dbName,
+      serverSelectionTimeoutMS: 10_000,
+    });
+    await adminConn.asPromise();
+
+    amqpConn = await amqp.connect(rmqUri);
+    amqpChannel = await amqpConn.createChannel();
+    amqpConn.on('error', () => undefined);
+    amqpChannel.on('error', () => undefined);
+  } catch (error) {
+    await infra?.cleanup().catch(() => undefined);
+    throw error;
+  }
 
   const initialServiceName = process.env.SERVICE_NAME;
   const restoreServiceName = (): void => {
@@ -487,7 +363,7 @@ export async function createRealAdapter(): Promise<EventPublishAdapter> {
             DatabaseModule.forRoot({ uri: effectiveMongoUri }),
             DatabaseModule.forFeature([ConformanceItemRepository]),
             RabbitMQModule.forRoot({
-              uri: rmq.uri,
+              uri: rmqUri,
               queue,
               exchange,
               startupTimeoutMs: 5_000,
@@ -703,25 +579,12 @@ export async function createRealAdapter(): Promise<EventPublishAdapter> {
         await amqpConn.close().catch(() => undefined);
       } finally {
         try {
-          if (adminConn.readyState === 1) {
+          if (existingMongo && adminConn.readyState === 1) {
             await adminConn.dropDatabase().catch(() => undefined);
           }
           await adminConn.close().catch(() => undefined);
         } finally {
-          if (mongo.container) {
-            try {
-              docker('rm', '--force', mongo.container);
-            } catch {
-              // ignore cleanup errors
-            }
-          }
-          if (rmq.container) {
-            try {
-              docker('rm', '--force', rmq.container);
-            } catch {
-              // ignore cleanup errors
-            }
-          }
+          await infra?.cleanup();
         }
       }
     },

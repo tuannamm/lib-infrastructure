@@ -1,5 +1,4 @@
 import 'reflect-metadata';
-import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { Module } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
@@ -19,10 +18,9 @@ import {
   getDatabaseConnectionToken,
 } from '@lib-infrastructure/database';
 import {
-  startMongoReplicaSet,
-  withDatabaseName,
-  type MongoReplicaSetHandle,
-} from '@lib-infrastructure/database/testing';
+  acquireTestInfra,
+  type TestInfraScope,
+} from '@lib-infrastructure/jest-preset/test-infra';
 import { RabbitMQModule, RabbitMQService } from '@lib-infrastructure/rabbitmq';
 import {
   BaseEvent,
@@ -50,13 +48,6 @@ class LocalPingEvent {
   constructor(readonly value: string) {}
 }
 
-const docker = (...args: string[]) =>
-  execFileSync('docker', args, {
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-    timeout: 60_000,
-  }).trim();
-
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function until<T>(
@@ -74,49 +65,20 @@ async function until<T>(
 
 describe('EventPublishModule integration (replica-set Mongo + RabbitMQ)', () => {
   const originalServiceName = process.env.SERVICE_NAME;
-  let mongoHandle: MongoReplicaSetHandle | undefined;
-  let rabbitContainer: string | undefined;
+  let infra: TestInfraScope | undefined;
   let mongoUri: string;
   let rabbitUri: string;
   let amqpConn: amqp.ChannelModel | undefined;
   let amqpChannel: amqp.Channel | undefined;
 
   beforeAll(async () => {
-    const session = process.env.AO_SESSION_ID ?? `local-jest-${process.pid}`;
-
-    // Start isolated MongoDB replica set via EV1 shared helper
-    mongoHandle = await startMongoReplicaSet({ label: session });
-    mongoUri = withDatabaseName(mongoHandle.uri, 'events_integration');
-
-    // Start isolated RabbitMQ 4 container
-    rabbitContainer = docker(
-      'run',
-      '--detach',
-      '--rm',
-      '--label',
-      `ao.session=${session}`,
-      '--publish',
-      '127.0.0.1::5672',
-      'rabbitmq:4-alpine',
-    );
-    const rabbitPort = docker('port', rabbitContainer, '5672/tcp')
-      .split(':')
-      .at(-1);
-    rabbitUri = `amqp://127.0.0.1:${rabbitPort}`;
-
-    const rabbitDeadline = Date.now() + 90_000;
-    while (true) {
-      try {
-        const conn = await amqp.connect(rabbitUri, { timeout: 2000 });
-        await conn.close();
-        break;
-      } catch (error) {
-        if (Date.now() >= rabbitDeadline) {
-          throw new Error(`RabbitMQ did not become ready: ${error}`);
-        }
-        await delay(500);
-      }
-    }
+    infra = await acquireTestInfra({
+      project: 'lib-events',
+      suite: 'outbox',
+      services: ['mongo', 'rabbitmq'],
+    });
+    mongoUri = infra.mongo!.uri;
+    rabbitUri = infra.rabbitmq!.uri;
 
     amqpConn = await amqp.connect(rabbitUri);
     amqpConn.on('error', () => undefined);
@@ -131,25 +93,20 @@ describe('EventPublishModule integration (replica-set Mongo + RabbitMQ)', () => 
       process.env.SERVICE_NAME = originalServiceName;
     }
     resetDecoratedIntegrationEvents();
+    let closeTimeout: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
         (async () => {
           await amqpChannel?.close().catch(() => undefined);
           await amqpConn?.close().catch(() => undefined);
         })(),
-        delay(2000),
+        new Promise<void>((resolve) => {
+          closeTimeout = setTimeout(resolve, 2000);
+        }),
       ]);
     } finally {
-      if (mongoHandle) {
-        await mongoHandle.stop().catch(() => undefined);
-      }
-      if (rabbitContainer) {
-        try {
-          docker('rm', '--force', rabbitContainer);
-        } catch {
-          // already removed
-        }
-      }
+      clearTimeout(closeTimeout);
+      await infra?.cleanup();
     }
   }, 30_000);
 

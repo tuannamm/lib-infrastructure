@@ -1,13 +1,15 @@
 'use strict';
 
 const {
-  createMongoReplicaSetGlobalSetup,
-} = require('../testing/mongo-replica-set.cjs');
+  acquireTestInfra,
+} = require('@lib-infrastructure/jest-preset/test-infra');
 
-module.exports = createMongoReplicaSetGlobalSetup({
-  image: 'mongo:7',
-  replicaSet: 'rs0',
-  username: 'admin',
-  password: 'admin123',
-  envVar: 'DATABASE_TEST_MONGO_URI',
-});
+module.exports = async () => {
+  const infra = await acquireTestInfra({
+    project: 'lib-database',
+    suite: 'integration',
+    services: ['mongo'],
+  });
+  global.__PMTEST_DATABASE_INFRA__ = infra;
+  process.env.DATABASE_TEST_MONGO_URI = infra.mongo.uri;
+};

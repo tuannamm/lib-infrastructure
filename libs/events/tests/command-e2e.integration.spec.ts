@@ -1,5 +1,4 @@
 import 'reflect-metadata';
-import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { Controller, Module, type INestApplication } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
@@ -14,7 +13,10 @@ import {
   UnitOfWork,
   getDatabaseConnectionToken,
 } from '@lib-infrastructure/database';
-import { withDatabaseName } from '@lib-infrastructure/database/testing';
+import {
+  acquireTestInfra,
+  type TestInfraScope,
+} from '@lib-infrastructure/jest-preset/test-infra';
 import {
   AnyEvent,
   RabbitMQModule,
@@ -76,13 +78,6 @@ class SenderTaskCompletedData {
   title!: string;
 }
 
-const docker = (...args: string[]) =>
-  execFileSync('docker', args, {
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-    timeout: 60_000,
-  }).trim();
-
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function until<T>(
@@ -132,138 +127,21 @@ function instrumentChannelAcks(
   };
 }
 
-async function startCm3MongoReplicaSet(name: string): Promise<{
-  containerId: string;
-  baseUri: string;
-}> {
-  const containerId = docker(
-    'run',
-    '--detach',
-    '--rm',
-    '--name',
-    name,
-    '--label',
-    'ao.session=cm3',
-    '--publish',
-    '127.0.0.1::27017',
-    'mongo:7',
-    '--replSet',
-    'rs0',
-    '--bind_ip_all',
-  );
-  const port = docker('port', containerId, '27017/tcp').split(':').at(-1);
-  if (!port) {
-    try {
-      docker('rm', '--force', containerId);
-    } catch {
-      // already removed
-    }
-    throw new Error('Failed to resolve MongoDB port');
-  }
-
-  try {
-    await until(async () => {
-      try {
-        const ok = docker(
-          'exec',
-          containerId,
-          'mongosh',
-          '--quiet',
-          '--eval',
-          'db.adminCommand({ ping: 1 }).ok',
-        );
-        return ok === '1';
-      } catch {
-        return false;
-      }
-    }, 60_000);
-
-    docker(
-      'exec',
-      containerId,
-      'mongosh',
-      '--quiet',
-      '--eval',
-      `rs.initiate({ _id: 'rs0', members: [{ _id: 0, host: '127.0.0.1:27017' }] })`,
-    );
-
-    await until(async () => {
-      try {
-        const primary = docker(
-          'exec',
-          containerId,
-          'mongosh',
-          '--quiet',
-          '--eval',
-          'Boolean(db.hello().isWritablePrimary)',
-        );
-        return primary === 'true';
-      } catch {
-        return false;
-      }
-    }, 60_000);
-  } catch (error) {
-    try {
-      docker('rm', '--force', containerId);
-    } catch {
-      // already removed
-    }
-    throw error;
-  }
-
-  return {
-    containerId,
-    baseUri: `mongodb://127.0.0.1:${port}/?replicaSet=rs0&directConnection=true`,
-  };
-}
-
 describe('Command messaging E2E integration (CM3: 2 Nest apps on Mongo rs0 + RabbitMQ)', () => {
   const originalServiceName = process.env.SERVICE_NAME;
   const originalCommandTargets = process.env.RABBITMQ_COMMAND_TARGETS;
-  let mongoContainer: string | undefined;
-  let rabbitContainer: string | undefined;
-  let baseMongoUri: string;
+  let infra: TestInfraScope | undefined;
   let rabbitUri: string;
   let amqpConn: amqp.ChannelModel | undefined;
   let amqpChannel: amqp.Channel | undefined;
 
   beforeAll(async () => {
-    const suffix = randomUUID().slice(0, 8);
-    const mongo = await startCm3MongoReplicaSet(`cm3-mongo-${suffix}`);
-    mongoContainer = mongo.containerId;
-    baseMongoUri = mongo.baseUri;
-
-    rabbitContainer = docker(
-      'run',
-      '--detach',
-      '--rm',
-      '--name',
-      `cm3-rmq-${suffix}`,
-      '--label',
-      'ao.session=cm3',
-      '--env',
-      'RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS=-rabbit dead_letter_worker_publisher_confirm_timeout 1000',
-      '--publish',
-      '127.0.0.1::5672',
-      'rabbitmq:3.13-management',
-    );
-    const rabbitPort = docker('port', rabbitContainer, '5672/tcp')
-      .split(':')
-      .at(-1);
-    if (!rabbitPort) {
-      throw new Error('Failed to resolve RabbitMQ port');
-    }
-    rabbitUri = `amqp://127.0.0.1:${rabbitPort}`;
-
-    await until(async () => {
-      try {
-        const conn = await amqp.connect(rabbitUri, { timeout: 2_000 });
-        await conn.close();
-        return true;
-      } catch {
-        return false;
-      }
-    }, 90_000);
+    infra = await acquireTestInfra({
+      project: 'lib-events',
+      suite: 'command-e2e',
+      services: ['mongo', 'rabbitmq'],
+    });
+    rabbitUri = infra.rabbitmq!.uri;
 
     amqpConn = await amqp.connect(rabbitUri);
     amqpConn.on('error', () => undefined);
@@ -298,14 +176,7 @@ describe('Command messaging E2E integration (CM3: 2 Nest apps on Mongo rs0 + Rab
       ]);
     } finally {
       clearTimeout(closeTimeout);
-      for (const cid of [mongoContainer, rabbitContainer]) {
-        if (!cid) continue;
-        try {
-          docker('rm', '--force', cid);
-        } catch {
-          // already removed
-        }
-      }
+      await infra?.cleanup();
     }
   }, 30_000);
 
@@ -322,8 +193,8 @@ describe('Command messaging E2E integration (CM3: 2 Nest apps on Mongo rs0 + Rab
     const appBService = `w-approval-${tag}`;
     const appBQueue = appBService;
     const appBDlq = `${appBQueue}.dlq`;
-    const mongoUriA = withDatabaseName(baseMongoUri, `cm3_${tag}_a`);
-    const mongoUriB = withDatabaseName(baseMongoUri, `cm3_${tag}_b`);
+    const mongoUriA = infra!.mongo!.databaseUri(`${tag}_a`);
+    const mongoUriB = infra!.mongo!.databaseUri(`${tag}_b`);
     const businessACol = `orders_${tag}`;
     const businessBCol = `approvals_${tag}`;
 
@@ -513,8 +384,8 @@ describe('Command messaging E2E integration (CM3: 2 Nest apps on Mongo rs0 + Rab
     const appBService = `w-approval-${tag}`;
     const appBQueue = appBService;
     const appBDlq = `${appBQueue}.dlq`;
-    const mongoUriA = withDatabaseName(baseMongoUri, `cm3_${tag}_a`);
-    const mongoUriB = withDatabaseName(baseMongoUri, `cm3_${tag}_b`);
+    const mongoUriA = infra!.mongo!.databaseUri(`${tag}_a`);
+    const mongoUriB = infra!.mongo!.databaseUri(`${tag}_b`);
     const businessACol = `orders_${tag}`;
     const businessBCol = `approvals_${tag}`;
 
@@ -684,8 +555,8 @@ describe('Command messaging E2E integration (CM3: 2 Nest apps on Mongo rs0 + Rab
     const appBQueue = exchange;
     const appBDlq = `${appBQueue}.dlq`;
     const eventObserverQueue = `observer.s3.${tag}`;
-    const mongoUriA = withDatabaseName(baseMongoUri, `cm3_${tag}_a`);
-    const mongoUriB = withDatabaseName(baseMongoUri, `cm3_${tag}_b`);
+    const mongoUriA = infra!.mongo!.databaseUri(`${tag}_a`);
+    const mongoUriB = infra!.mongo!.databaseUri(`${tag}_b`);
     const businessBCol = `approvals_${tag}`;
 
     process.env.SERVICE_NAME = appAService;
@@ -901,8 +772,8 @@ describe('Command messaging E2E integration (CM3: 2 Nest apps on Mongo rs0 + Rab
     const appBService = `w-approval-${tag}`;
     const appBQueue = appBService;
     const appBDlq = `${appBQueue}.dlq`;
-    const mongoUriA = withDatabaseName(baseMongoUri, `cm3_${tag}_a`);
-    const mongoUriB = withDatabaseName(baseMongoUri, `cm3_${tag}_b`);
+    const mongoUriA = infra!.mongo!.databaseUri(`${tag}_a`);
+    const mongoUriB = infra!.mongo!.databaseUri(`${tag}_b`);
     const businessBCol = `approvals_${tag}`;
 
     process.env.SERVICE_NAME = appAService;
@@ -1081,8 +952,8 @@ describe('Command messaging E2E integration (CM3: 2 Nest apps on Mongo rs0 + Rab
     const appBService = `w-approval-${tag}`;
     const appBQueue = appBService;
     const appBDlq = `${appBQueue}.dlq`;
-    const mongoUriA = withDatabaseName(baseMongoUri, `cm3_${tag}_a`);
-    const mongoUriB = withDatabaseName(baseMongoUri, `cm3_${tag}_b`);
+    const mongoUriA = infra!.mongo!.databaseUri(`${tag}_a`);
+    const mongoUriB = infra!.mongo!.databaseUri(`${tag}_b`);
 
     process.env.SERVICE_NAME = appAService;
 
@@ -1277,8 +1148,8 @@ describe('Command messaging E2E integration (CM3: 2 Nest apps on Mongo rs0 + Rab
     const appBService = `w-approval-${tag}`;
     const appBQueue = appBService;
     const appBDlq = `${appBQueue}.dlq`;
-    const mongoUriA = withDatabaseName(baseMongoUri, `cm3_${tag}_a`);
-    const mongoUriB = withDatabaseName(baseMongoUri, `cm3_${tag}_b`);
+    const mongoUriA = infra!.mongo!.databaseUri(`${tag}_a`);
+    const mongoUriB = infra!.mongo!.databaseUri(`${tag}_b`);
     const businessBCol = `approvals_${tag}`;
 
     process.env.SERVICE_NAME = appAService;
@@ -1438,8 +1309,8 @@ describe('Command messaging E2E integration (CM3: 2 Nest apps on Mongo rs0 + Rab
     const watcherQueue = `${appCService}.q`;
     const watcherDlq = `${watcherQueue}.dlq`;
     const rawHashQueue = `raw.hash.${tag}`;
-    const mongoUriA = withDatabaseName(baseMongoUri, `cm3_${tag}_a`);
-    const mongoUriB = withDatabaseName(baseMongoUri, `cm3_${tag}_b`);
+    const mongoUriA = infra!.mongo!.databaseUri(`${tag}_a`);
+    const mongoUriB = infra!.mongo!.databaseUri(`${tag}_b`);
 
     process.env.SERVICE_NAME = appAService;
 
@@ -1689,8 +1560,8 @@ describe('Command messaging E2E integration (CM3: 2 Nest apps on Mongo rs0 + Rab
     const appAService = `w-sender-${tag}`;
     const appBService = `w-approval-${tag}`;
     const appBQueue = appBService;
-    const mongoUriA = withDatabaseName(baseMongoUri, `cm3_${tag}_a`);
-    const mongoUriB = withDatabaseName(baseMongoUri, `cm3_${tag}_b`);
+    const mongoUriA = infra!.mongo!.databaseUri(`${tag}_a`);
+    const mongoUriB = infra!.mongo!.databaseUri(`${tag}_b`);
     const businessACol = `orders_${tag}`;
     const businessBCol = `approvals_${tag}`;
 

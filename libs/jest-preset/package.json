@@ -6,15 +6,25 @@
   "exports": {
     ".": "./src/index.cjs",
     "./package.json": "./package.json",
-    "./run-jest": "./src/run-jest.cjs"
+    "./run-jest": "./src/run-jest.cjs",
+    "./test-infra": {
+      "types": "./test-infra/index.d.ts",
+      "@org/source": "./test-infra/index.cjs",
+      "default": "./test-infra/index.cjs"
+    }
   },
   "nx": {
     "name": "jest-preset",
     "targets": {
       "test": {
-        "dependsOn": []
+        "dependsOn": [],
+        "cache": true
       },
       "test:integration": {
+        "dependsOn": [],
+        "cache": false
+      },
+      "test:shared": {
         "dependsOn": [],
         "cache": false
       }
@@ -31,8 +41,9 @@
   "scripts": {
     "test": "node -e \"require('@lib-infrastructure/jest-preset/run-jest')\" -- --config jest.config.cjs --runInBand",
     "test:integration": "node -e \"require('@lib-infrastructure/jest-preset/run-jest')\" -- --config jest.config.cjs --testMatch \"**/*.integration.spec.ts\" --testPathIgnorePatterns node_modules dist --passWithNoTests --runInBand",
-    "lint": "oxlint src/ tests/",
-    "build": "tsc --build tsconfig.lib.json"
+    "lint": "oxlint src/ test-infra/ tests/",
+    "build": "tsc --build tsconfig.lib.json",
+    "test:shared": "node -e \"require('@lib-infrastructure/jest-preset/run-jest')\" -- --config jest.shared.config.cjs --runInBand"
   },
   "bin": {
     "backend-jest": "./src/run-jest.cjs"

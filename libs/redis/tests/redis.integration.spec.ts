@@ -1,39 +1,31 @@
 export {};
 require('reflect-metadata');
 const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
 const { createServer, createConnection } = require('node:net');
 const { Module, Logger } = require('@nestjs/common');
 const { NestFactory } = require('@nestjs/core');
 const { RedisModule, RedisService } = require('../src');
 Logger.overrideLogger(false);
-import { execFileSync } from 'node:child_process';
+const {
+  acquireTestInfra,
+} = require('@lib-infrastructure/jest-preset/test-infra');
 
 let uri: string;
-let container: string | undefined;
-const docker = (...args: string[]) => execFileSync('docker', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+let infra: Awaited<ReturnType<typeof acquireTestInfra>> | undefined;
 
 beforeAll(async () => {
-  // Each invocation gets a dedicated broker and a random loopback port.
-  container = docker('run', '--detach', '--rm', '--label',
-    `ao.session=${process.env.AO_SESSION_ID ?? 'local-jest'}`,
-    '--publish', '127.0.0.1::6379', 'redis:7.4-alpine');
-  const deadline = Date.now() + 90_000;
-  while (true) {
-    try {
-      docker('exec', container, ...['redis-cli', 'ping']);
-      break;
-    } catch (error) {
-      if (Date.now() >= deadline) throw error;
-      await new Promise((resolve) => setTimeout(resolve, 500));
-    }
-  }
-  const mapped = docker('port', container, '6379/tcp').split(':').at(-1);
-  uri = `redis://127.0.0.1:${mapped}`;
+  infra = await acquireTestInfra({
+    project: 'lib-redis',
+    suite: 'integration',
+    services: ['redis'],
+  });
+  uri = infra.redis.uri;
 }, 100_000);
 
-afterAll(() => {
-  if (container) docker('rm', '--force', container);
+afterAll(async () => {
+  await infra?.cleanup();
 });
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -53,6 +45,30 @@ async function context(imports) {
     abortOnError: false,
   });
 }
+
+test('shared Redis probe closes a socket when connect times out', () => {
+  const probePath = require.resolve('@lib-infrastructure/jest-preset/test-infra').replace(
+    /index\.cjs$/,
+    'probes.cjs',
+  );
+  const script = `
+    const assert = require('node:assert/strict');
+    const { EventEmitter } = require('node:events');
+    const Module = require('node:module');
+    const load = Module._load;
+    const socket = new EventEmitter();
+    socket.destroy = () => { socket.destroyed = true; };
+    Module._load = function (id, ...args) {
+      return id === 'node:net' ? { createConnection: () => socket } : load.call(this, id, ...args);
+    };
+    const { probeRedis } = require(process.argv[1]);
+    probeRedis('redis://127.0.0.1:6379', 10).then((ready) => {
+      assert.equal(ready, false);
+      assert.equal(socket.destroyed, true);
+    }).catch((error) => { console.error(error); process.exitCode = 1; });
+  `;
+  execFileSync(process.execPath, ['-e', script, probePath], { timeout: 5000 });
+});
 
 test(
   'bare imports share one service; explicit config ignores invalid environment',
@@ -90,7 +106,7 @@ test(
         app.select(B).get('B_REDIS', { strict: true }).redis,
       );
       assert.equal(redis.isReady, true);
-      const key = `redis-test:${randomUUID()}`;
+      const key = infra.redis.key(`basic-${randomUUID()}`);
       try {
         assert.equal(await redis.ping(), 'PONG');
         assert.equal(await redis.get(key), null);
@@ -185,7 +201,7 @@ test(
       upstream.port = String(proxy.address().port);
       app = await context([RedisModule.forRoot({ uri: upstream.toString() })]);
       const redis = app.get(RedisService);
-      const key = `redis-offline:${randomUUID()}`;
+      const key = infra.redis.key(`offline-${randomUUID()}`);
       online = false;
       for (const socket of sockets) socket.destroy();
       await until(() => !redis.isReady);

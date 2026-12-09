@@ -1,5 +1,4 @@
 import 'reflect-metadata';
-import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { Controller, Module } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
@@ -21,10 +20,9 @@ import {
   getDatabaseConnectionToken,
 } from '@lib-infrastructure/database';
 import {
-  startMongoReplicaSet,
-  withDatabaseName,
-  type MongoReplicaSetHandle,
-} from '@lib-infrastructure/database/testing';
+  acquireTestInfra,
+  type TestInfraScope,
+} from '@lib-infrastructure/jest-preset/test-infra';
 import {
   NonRetryableError,
   RabbitMQModule,
@@ -78,13 +76,6 @@ class ProjectProgressUpdatedData {
   taskId!: string;
 }
 
-const docker = (...args: string[]) =>
-  execFileSync('docker', args, {
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-    timeout: 60_000,
-  }).trim();
-
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function until<T>(
@@ -107,49 +98,20 @@ async function until<T>(
 
 describe('Event consume E2E integration (C3: Outbox + RabbitMQ TTL/DLQ + Mongo rs0 Inbox)', () => {
   const originalServiceName = process.env.SERVICE_NAME;
-  let mongoHandle: MongoReplicaSetHandle | undefined;
-  let rabbitContainer: string | undefined;
+  let infra: TestInfraScope | undefined;
   let mongoUri: string;
   let rabbitUri: string;
   let amqpConn: amqp.ChannelModel | undefined;
   let amqpChannel: amqp.Channel | undefined;
 
   beforeAll(async () => {
-    const session =
-      process.env.AO_SESSION_ID ?? `local-c3-${process.pid}`;
-    mongoHandle = await startMongoReplicaSet({ label: session });
-    mongoUri = withDatabaseName(mongoHandle.uri, 'events_c3_e2e');
-
-    rabbitContainer = docker(
-      'run',
-      '--detach',
-      '--rm',
-      '--name',
-      `${session}-c3-rmq-${randomUUID().slice(0, 8)}`,
-      '--label',
-      `ao.session=${session}`,
-      '--publish',
-      '127.0.0.1::5672',
-      'rabbitmq:3.13-management',
-    );
-    const rabbitPort = docker('port', rabbitContainer, '5672/tcp')
-      .split(':')
-      .at(-1);
-    rabbitUri = `amqp://127.0.0.1:${rabbitPort}`;
-
-    const deadline = Date.now() + 90_000;
-    while (true) {
-      try {
-        const conn = await amqp.connect(rabbitUri, { timeout: 2000 });
-        await conn.close();
-        break;
-      } catch (error) {
-        if (Date.now() >= deadline) {
-          throw new Error(`RabbitMQ did not become ready: ${error}`);
-        }
-        await delay(500);
-      }
-    }
+    infra = await acquireTestInfra({
+      project: 'lib-events',
+      suite: 'consume-e2e',
+      services: ['mongo', 'rabbitmq'],
+    });
+    mongoUri = infra.mongo!.uri;
+    rabbitUri = infra.rabbitmq!.uri;
 
     amqpConn = await amqp.connect(rabbitUri);
     amqpConn.on('error', () => undefined);
@@ -164,25 +126,20 @@ describe('Event consume E2E integration (C3: Outbox + RabbitMQ TTL/DLQ + Mongo r
       process.env.SERVICE_NAME = originalServiceName;
     }
     resetDecoratedIntegrationEvents();
+    let closeTimeout: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
         (async () => {
           await amqpChannel?.close().catch(() => undefined);
           await amqpConn?.close().catch(() => undefined);
         })(),
-        delay(2000),
+        new Promise<void>((resolve) => {
+          closeTimeout = setTimeout(resolve, 2000);
+        }),
       ]);
     } finally {
-      if (mongoHandle) {
-        await mongoHandle.stop().catch(() => undefined);
-      }
-      if (rabbitContainer) {
-        try {
-          docker('rm', '--force', rabbitContainer);
-        } catch {
-          // already removed
-        }
-      }
+      clearTimeout(closeTimeout);
+      await infra?.cleanup();
     }
   }, 30_000);
 
@@ -576,6 +533,11 @@ describe('Event consume E2E integration (C3: Outbox + RabbitMQ TTL/DLQ + Mongo r
           await amqpChannel!.get(consumerDlq, { noAck: true }),
         ).toBe(false);
 
+        const rmqAuth = `Basic ${Buffer.from(
+          `${infra!.rabbitmq!.user}:${infra!.rabbitmq!.password}`,
+          'utf8',
+        ).toString('base64')}`;
+
         const assertQueuesDrained = async () => {
           const trackedQueues = [
             consumerQueue,
@@ -589,38 +551,34 @@ describe('Event consume E2E integration (C3: Outbox + RabbitMQ TTL/DLQ + Mongo r
             ) {
               return false;
             }
-            const raw = docker(
-              'exec',
-              rabbitContainer!,
-              'rabbitmqctl',
-              'list_queues',
-              '--silent',
-              '--formatter',
-              'json',
-              'name',
-              'messages',
-              'messages_ready',
-              'messages_unacknowledged',
+            const res = await fetch(
+              `${infra!.rabbitmq!.managementUrl}/api/queues/${encodeURIComponent(infra!.rabbitmq!.vhost)}`,
+              { headers: { authorization: rmqAuth } },
             );
-            const listed = JSON.parse(raw) as Array<{
+            if (!res.ok) return false;
+            const listed = (await res.json()) as Array<{
               name: string;
-              messages: number;
-              messages_ready: number;
-              messages_unacknowledged: number;
+              messages?: number;
+              messages_ready?: number;
+              messages_unacknowledged?: number;
             }>;
             for (const qName of trackedQueues) {
               const info = listed.find((q) => q.name === qName);
               if (
                 !info ||
-                info.messages !== 0 ||
-                info.messages_ready !== 0 ||
-                info.messages_unacknowledged !== 0
+                (info.messages ?? 0) !== 0 ||
+                (info.messages_ready ?? 0) !== 0 ||
+                (info.messages_unacknowledged ?? 0) !== 0
               ) {
+                return false;
+              }
+              const live = await amqpChannel!.checkQueue(qName);
+              if (live.messageCount !== 0) {
                 return false;
               }
             }
             return true;
-          }, 10_000);
+          }, 20_000);
         };
 
         // ===================================================================

@@ -20,10 +20,9 @@ import {
   getDatabaseConnectionToken,
 } from '@lib-infrastructure/database';
 import {
-  startMongoReplicaSet,
-  withDatabaseName,
-  type MongoReplicaSetHandle,
-} from '@lib-infrastructure/database/testing';
+  acquireTestInfra,
+  type TestInfraScope,
+} from '@lib-infrastructure/jest-preset/test-infra';
 import {
   isNonRetryableError,
   NonRetryableError,
@@ -123,13 +122,16 @@ function makeTaskCompletedEnvelope(
 
 describe('EventConsumeModule integration (real MongoDB replica set)', () => {
   const originalServiceName = process.env.SERVICE_NAME;
-  let mongoHandle: MongoReplicaSetHandle | undefined;
+  let infra: TestInfraScope | undefined;
   let mongoUri: string;
 
   beforeAll(async () => {
-    const session = process.env.AO_SESSION_ID ?? `local-jest-${process.pid}`;
-    mongoHandle = await startMongoReplicaSet({ label: session });
-    mongoUri = withDatabaseName(mongoHandle.uri, 'events_consume_integration');
+    infra = await acquireTestInfra({
+      project: 'lib-events',
+      suite: 'consume',
+      services: ['mongo'],
+    });
+    mongoUri = infra.mongo!.uri;
   }, 120_000);
 
   afterAll(async () => {
@@ -139,9 +141,7 @@ describe('EventConsumeModule integration (real MongoDB replica set)', () => {
       process.env.SERVICE_NAME = originalServiceName;
     }
     resetDecoratedIntegrationEvents();
-    if (mongoHandle) {
-      await mongoHandle.stop().catch(() => undefined);
-    }
+    await infra?.cleanup();
   }, 30_000);
 
   beforeEach(() => {
@@ -520,10 +520,7 @@ describe('EventConsumeModule integration (real MongoDB replica set)', () => {
   it(
     'supports custom inboxTtlSeconds and isolates inbox keys across distinct SERVICE_NAME consumers',
     async () => {
-      const customDbUri = withDatabaseName(
-        mongoHandle!.uri,
-        `events_consume_custom_${randomUUID().slice(0, 8)}`,
-      );
+      const customDbUri = infra!.mongo!.databaseUri('custom');
       const customTtl = 7_200;
 
       const makeApp = async (serviceName: string) => {

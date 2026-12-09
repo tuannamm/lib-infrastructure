@@ -29,35 +29,24 @@ const {
   COMMAND_HEADER,
   COMMAND_VERSION_HEADER,
 } = require('../src');
-import { execFileSync } from 'node:child_process';
+const {
+  acquireTestInfra,
+} = require('@lib-infrastructure/jest-preset/test-infra');
 
 let uri: string;
-let container: string | undefined;
-const docker = (...args: string[]) => execFileSync('docker', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 15_000 }).trim();
+let infra: Awaited<ReturnType<typeof acquireTestInfra>> | undefined;
 
 beforeAll(async () => {
-  // Each invocation gets a dedicated broker and a random loopback port.
-  container = docker('run', '--detach', '--rm', '--name', `cm1-rabbitmq-${randomUUID()}`, '--label',
-    `ao.session=${process.env.AO_SESSION_ID ?? 'local-jest'}`,
-    '--env', 'RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS=-rabbit dead_letter_worker_publisher_confirm_timeout 1000',
-    '--publish', '127.0.0.1::5672', 'rabbitmq:3.13-management');
-  const mapped = docker('port', container, '5672/tcp').split(':').at(-1);
-  uri = `amqp://127.0.0.1:${mapped}`;
-  const deadline = Date.now() + 90_000;
-  while (true) {
-    try {
-      const connection = await amqp.connect(uri, { timeout: 2_000 });
-      await connection.close();
-      break;
-    } catch (error) {
-      if (Date.now() >= deadline) throw new Error(`RabbitMQ did not become ready: ${error}`);
-      await new Promise((resolve) => setTimeout(resolve, 500));
-    }
-  }
+  infra = await acquireTestInfra({
+    project: 'lib-rabbitmq',
+    suite: 'integration',
+    services: ['rabbitmq'],
+  });
+  uri = infra.rabbitmq.uri;
 }, 100_000);
 
-afterAll(() => {
-  if (container) docker('rm', '--force', container);
+afterAll(async () => {
+  await infra?.cleanup();
 });
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));

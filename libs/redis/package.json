@@ -40,7 +40,7 @@
   },
   "scripts": {
     "test": "node -e \"require('@lib-infrastructure/jest-preset/run-jest')\" -- --config jest.config.cjs --runInBand",
-    "test:integration": "node -e \"require('@lib-infrastructure/jest-preset/run-jest')\" -- --config jest.integration.config.cjs --runInBand --passWithNoTests"
+    "test:integration": "node -e \"require('@lib-infrastructure/jest-preset/run-jest')\" -- --config jest.integration.config.cjs --passWithNoTests"
   },
   "devDependencies": {
     "@lib-infrastructure/jest-preset": "0.0.1",
