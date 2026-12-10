@@ -1,4 +1,4 @@
-import { Inject, type OnModuleInit, type Type } from '@nestjs/common';
+import { Inject, Optional, type OnModuleInit, type Type } from '@nestjs/common';
 import type { ClientSession, Connection, Model, QueryFilter, Types } from 'mongoose';
 import {
   DatabaseError,
@@ -13,13 +13,17 @@ import {
 } from './unit-of-work';
 
 export const REPOSITORY_CONNECTION = Symbol('MongoDBRepositoryConnection');
+export const REPOSITORY_COLLECTIONS = Symbol('MongoDBRepositoryCollections');
 const registeredEntities = new WeakMap<Connection, Map<string, Type>>();
+const registeredCollections = new WeakMap<Connection, Map<Type, string>>();
 
 export interface MongoDBDatabase<T extends object> {
   readonly entity: Type<T>;
 }
 
-export type MongoDBDocument<T> = T & { _id: Types.ObjectId };
+export type MongoDBDocument<T> = T & {
+  _id: T extends { _id: infer Id } ? Id : Types.ObjectId;
+};
 export interface MongoDBFindOptions {
   skip?: number;
   limit?: number;
@@ -35,6 +39,10 @@ export abstract class MongoDBRepository<T extends object>
   @Inject(REPOSITORY_CONNECTION)
   private readonly connection!: Connection;
 
+  @Optional()
+  @Inject(REPOSITORY_COLLECTIONS)
+  private readonly collections?: Map<Type, string>;
+
   protected model!: Model<T>;
 
   // Optional manual model keeps standalone adapters/tests usable. Nest normally supplies the shared connection.
@@ -49,7 +57,16 @@ export abstract class MongoDBRepository<T extends object>
       );
     }
     if (!this.model) {
-      const { collection, schema } = getEntityDefinition(this.entity);
+      const { collection, schema } = getEntityDefinition(
+        this.entity,
+        this.collections?.get(this.constructor as Type),
+      );
+      let collections = registeredCollections.get(this.connection);
+      if (!collections)
+        registeredCollections.set(this.connection, (collections = new Map()));
+      if (collections.has(this.entity) && collections.get(this.entity) !== collection) {
+        throw new Error('Conflicting collections registered for the same MongoDB entity');
+      }
       let entities = registeredEntities.get(this.connection);
       if (!entities)
         registeredEntities.set(this.connection, (entities = new Map()));
@@ -72,10 +89,16 @@ export abstract class MongoDBRepository<T extends object>
       this.model =
         cached ?? this.connection.model<T>(collection, schema, collection);
       entities.set(collection, this.entity);
+      collections.set(this.entity, collection);
     }
     await this.execute(async () => {
       await this.model.init();
     });
+  }
+
+  /** Explicitly create declared indexes even when automatic index creation is disabled. */
+  async ensureIndexes(): Promise<void> {
+    await this.execute(() => this.model.ensureIndexes());
   }
 
   protected currentSession(): ClientSession | undefined {

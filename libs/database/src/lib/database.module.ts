@@ -1,11 +1,10 @@
 import { Logger, Module, type DynamicModule, type Provider } from '@nestjs/common';
 import { MongooseModule, getConnectionToken } from '@nestjs/mongoose';
 import type { Connection } from 'mongoose';
-import type { Type } from '@nestjs/common';
-import type { MongoDBRepository } from './mongodb.repository';
 import {
   registerRepositories,
   type MongoDBFeatureOptions,
+  type MongoDBFeatureRepository,
 } from './repositories.module';
 import {
   resolveDatabaseOptions,
@@ -90,7 +89,7 @@ function register(options: DatabaseAsyncOptions): DynamicModule {
 })
 export class DatabaseModule {
   static forFeature(
-    repositories: Type<MongoDBRepository<any>>[],
+    repositories: MongoDBFeatureRepository[],
     options: string | MongoDBFeatureOptions = {},
   ): DynamicModule {
     return registerRepositories(repositories, options);

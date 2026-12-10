@@ -4,8 +4,12 @@ export {
   getUnitOfWorkToken,
   type UnitOfWorkOptions,
 } from './lib/unit-of-work';
-export type { MongoDBFeatureOptions } from './lib/repositories.module';
-export { Entity, Field, type EntityOptions } from './lib/entity';
+export type {
+  MongoDBFeatureOptions,
+  MongoDBFeatureRepository,
+  MongoDBRepositoryRegistration,
+} from './lib/repositories.module';
+export { Entity, Field, getEntityDefinition, type EntityOptions } from './lib/entity';
 export {
   MongoDBRepository,
   type MongoDBDatabase,
