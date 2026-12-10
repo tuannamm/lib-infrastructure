@@ -78,6 +78,7 @@ describe('OutboxRelayService', () => {
     exchange?: string;
     relay?: {
       intervalMs?: number;
+      backlogIntervalMs?: number;
       batchSize?: number;
       leaseMs?: number;
       maxBackoffMs?: number;
@@ -581,6 +582,31 @@ describe('OutboxRelayService', () => {
       }
     } finally {
       warnSpy.mockRestore();
+      await app.close();
+    }
+  });
+
+  it.each([
+    ['drains a backlog without waiting intervalMs', undefined, 5],
+    ['can disable draining with backlogIntervalMs', 60_000, 2],
+  ])('%s', async (_name, backlogIntervalMs, expected) => {
+    const collection = new InMemoryOutboxCollection();
+    for (let i = 0; i < 5; i++) collection.docs.push(makeDoc({ _id: `row-${i}` }));
+    const publishEvent = jest.fn().mockResolvedValue(undefined);
+    const { app } = await bootRelay({
+      collection,
+      publishEvent,
+      relay: {
+        intervalMs: 100,
+        batchSize: 2,
+        ...(backlogIntervalMs === undefined ? {} : { backlogIntervalMs }),
+      },
+    });
+    try {
+      // Without draining the second batch would need a second 100ms tick, then 60s.
+      await new Promise((r) => setTimeout(r, 150));
+      expect(publishEvent).toHaveBeenCalledTimes(expected);
+    } finally {
       await app.close();
     }
   });

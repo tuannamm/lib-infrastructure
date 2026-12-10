@@ -200,6 +200,17 @@ export class InMemoryOutboxCollection {
     return { insertedId: doc._id };
   }
 
+  readonly insertManySizes: number[] = [];
+
+  async insertMany(
+    docs: FakeOutboxDoc[],
+    options?: { session?: ClientSession },
+  ): Promise<{ insertedCount: number }> {
+    this.insertManySizes.push(docs.length);
+    for (const doc of docs) await this.insertOne(doc, options);
+    return { insertedCount: docs.length };
+  }
+
   async findOne(
     filter: Record<string, any>,
     options?: { sort?: Record<string, 1 | -1> },

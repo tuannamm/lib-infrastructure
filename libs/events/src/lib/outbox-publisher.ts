@@ -31,6 +31,13 @@ import {
   validateEventData,
 } from './validate-data';
 
+const OUTBOX_INSERT_BATCH = 1000;
+
+interface PreparedEvent {
+  event: BaseEvent;
+  record: OutboxRecord;
+}
+
 /**
  * Custom CQRS IEventPublisher installed by EventPublishModule.
  *
@@ -64,23 +71,30 @@ export class OutboxEventPublisher implements IEventPublisher<IEvent> {
     dispatcherContext?: unknown,
     asyncContext?: any,
   ): any {
-    const ctor = (event as object | null | undefined)?.constructor;
-    const meta = ctor ? this.registry.getMetadata(ctor) : undefined;
+    const meta = this.integrationMetadata(event);
     if (!meta) {
-      if (ctor && getIntegrationEventMetadata(ctor)) {
-        throw new Error(
-          `Integration event "${ctor.name}" is decorated with @IntegrationEvent but not registered via EventPublishModule.forFeature()`,
-        );
-      }
       return this.fallback?.publish(event, dispatcherContext, asyncContext);
     }
 
-    this.enlistIntegrationEvent(
-      event as unknown as BaseEvent,
-      meta,
+    this.enlist(
+      [this.prepare(event as unknown as BaseEvent, meta)],
       dispatcherContext,
       asyncContext,
     );
+  }
+
+  /** Metadata of a registered integration event; undefined for local events. */
+  private integrationMetadata(
+    event: unknown,
+  ): IntegrationEventMetadata | undefined {
+    const ctor = (event as object | null | undefined)?.constructor;
+    const meta = ctor ? this.registry.getMetadata(ctor) : undefined;
+    if (!meta && ctor && getIntegrationEventMetadata(ctor)) {
+      throw new Error(
+        `Integration event "${ctor.name}" is decorated with @IntegrationEvent but not registered via EventPublishModule.forFeature()`,
+      );
+    }
+    return meta;
   }
 
   publishAll<TEvent extends IEvent>(
@@ -89,9 +103,16 @@ export class OutboxEventPublisher implements IEventPublisher<IEvent> {
     asyncContext?: any,
   ): any {
     if (!events || events.length === 0) return;
+    // All integration events are validated first and persisted with one
+    // insert per OUTBOX_INSERT_BATCH, so large batches cost few round trips.
+    const batch: PreparedEvent[] = [];
     for (const event of events) {
-      this.publish(event, dispatcherContext, asyncContext);
+      const meta = this.integrationMetadata(event);
+      if (meta)
+        batch.push(this.prepare(event as unknown as BaseEvent, meta));
+      else this.fallback?.publish(event, dispatcherContext, asyncContext);
     }
+    if (batch.length) this.enlist(batch, dispatcherContext, asyncContext);
   }
 
   private resolveUnitOfWork(): UnitOfWork | undefined {
@@ -105,12 +126,10 @@ export class OutboxEventPublisher implements IEventPublisher<IEvent> {
     }
   }
 
-  private enlistIntegrationEvent(
+  private prepare(
     event: BaseEvent,
     meta: IntegrationEventMetadata,
-    dispatcherContext?: unknown,
-    asyncContext?: any,
-  ): void {
+  ): PreparedEvent {
     const uow = this.resolveUnitOfWork();
     const session = uow?.inTransaction() ? uow.currentSession() : undefined;
     if (!uow || !uow.inTransaction() || !session) {
@@ -180,10 +199,22 @@ export class OutboxEventPublisher implements IEventPublisher<IEvent> {
       publishedAt: null,
     };
 
+    return { event, record };
+  }
+
+  private enlist(
+    batch: PreparedEvent[],
+    dispatcherContext?: unknown,
+    asyncContext?: any,
+  ): void {
+    // prepare() proved a transaction is active in this call stack.
+    const uow = this.resolveUnitOfWork()!;
     uow.beforeCommit(async () => {
       const activeSession = uow.currentSession();
       if (!uow.inTransaction() || !activeSession) {
-        throw new EventOutsideTransactionError(event.constructor?.name);
+        throw new EventOutsideTransactionError(
+          batch[0].event.constructor?.name,
+        );
       }
       const connection = this.moduleRef.get<DatabaseConnection>(
         getDatabaseConnectionToken(this.options.connectionName),
@@ -195,17 +226,26 @@ export class OutboxEventPublisher implements IEventPublisher<IEvent> {
           'Database connection is not available for event_outbox insertion',
         );
       }
-      await db
-        .collection<OutboxRecord>(OUTBOX_COLLECTION)
-        .insertOne(record, { session: activeSession });
+      const outbox = db.collection<OutboxRecord>(OUTBOX_COLLECTION);
+      if (batch.length === 1) {
+        await outbox.insertOne(batch[0].record, { session: activeSession });
+        return;
+      }
+      // Bounded commands stay within the connection's socket timeout.
+      for (let i = 0; i < batch.length; i += OUTBOX_INSERT_BATCH)
+        await outbox.insertMany(
+          batch.slice(i, i + OUTBOX_INSERT_BATCH).map((item) => item.record),
+          { session: activeSession },
+        );
     });
 
     uow.afterCommit(() => {
-      this.fallback?.publish(
-        event as unknown as IEvent,
-        dispatcherContext,
-        asyncContext,
-      );
+      for (const { event } of batch)
+        this.fallback?.publish(
+          event as unknown as IEvent,
+          dispatcherContext,
+          asyncContext,
+        );
     });
   }
 }

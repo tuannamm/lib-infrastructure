@@ -56,6 +56,8 @@ export class OutboxRelayService
   private timer?: ReturnType<typeof setTimeout>;
   private inFlight?: Promise<number>;
   private stopping = false;
+  /** Set when a partition published a full batch, so more rows are probably waiting. */
+  private backlog = false;
   private transport?: EventTransport;
   private ownedRabbitMQ?: RabbitMQService;
 
@@ -161,22 +163,24 @@ export class OutboxRelayService
     );
   }
 
-  private scheduleNextTick(): void {
+  private scheduleNextTick(delayMs = this.options.relay.intervalMs): void {
     if (this.stopping) return;
     this.timer = setTimeout(async () => {
       this.timer = undefined;
       if (this.stopping) return;
+      let next = this.options.relay.intervalMs;
       try {
         await this.processBatch();
+        if (this.backlog) next = this.options.relay.backlogIntervalMs;
       } catch (error) {
         this.logger.warn('Outbox relay tick failed', {
           source: this.registry.source,
           ...formatOutboxError(error),
         });
       } finally {
-        this.scheduleNextTick();
+        this.scheduleNextTick(next);
       }
-    }, this.options.relay.intervalMs);
+    }, delayMs);
     this.timer.unref?.();
   }
 
@@ -200,6 +204,7 @@ export class OutboxRelayService
     const transport = this.transport ?? this.resolveTransport();
     if (!transport) return 0;
 
+    this.backlog = false;
     let published = 0;
     for (const kind of ['event', 'command'] as const) {
       const kindFilter = kind === 'event'
@@ -339,6 +344,7 @@ export class OutboxRelayService
     }
 
     let publishedCount = 0;
+    let leaseExpiresAt = leaseUntil.getTime();
     for (let i = 0; i < batch.length; i++) {
       const doc = batch[i];
       if (this.stopping) {
@@ -347,52 +353,35 @@ export class OutboxRelayService
         break;
       }
 
-      // Verify we still hold an unexpired lease before publishing and renew
-      // this row + remaining batch rows so a healthy slow batch does not expire.
+      // Renew only once half the lease is used: while it is unexpired no other relay can
+      // take these rows, and the guarded settle below still detects lost ownership.
       const checkNow = new Date();
-      const renewedUntil = new Date(
-        checkNow.getTime() + this.options.relay.leaseMs,
-      );
-      const owned = await collection.findOneAndUpdate(
-        {
-          _id: doc._id,
-          source,
-          status: 'pending',
-          lockedBy: this.instanceId,
-          lockedUntil: { $gt: checkNow },
-        },
-        {
-          $set: { lockedUntil: renewedUntil },
-        },
-        { returnDocument: 'after' },
-      );
-      if (!owned) {
-        break;
-      }
-
       const remainingIds = batch.slice(i + 1).map((item) => item._id);
-      if (remainingIds.length > 0) {
-        await collection.updateMany(
+      if (leaseExpiresAt - checkNow.getTime() <= this.options.relay.leaseMs / 2) {
+        const renewedUntil = new Date(
+          checkNow.getTime() + this.options.relay.leaseMs,
+        );
+        const renewed = await collection.updateMany(
           {
-            _id: { $in: remainingIds },
+            _id: { $in: [doc._id, ...remainingIds] },
             source,
             status: 'pending',
             lockedBy: this.instanceId,
             lockedUntil: { $gt: checkNow },
           },
-          {
-            $set: { lockedUntil: renewedUntil },
-          },
+          { $set: { lockedUntil: renewedUntil } },
         );
+        if (renewed.matchedCount !== remainingIds.length + 1) break;
+        leaseExpiresAt = renewedUntil.getTime();
       }
 
       try {
-        if (owned.kind === 'command') {
+        if (doc.kind === 'command') {
           if (!transport.publishCommand) throw new Error('Command transport is unavailable');
-          await transport.publishCommand(owned.envelope as CommandEnvelope, { queue: owned.destination ?? owned.routingKey });
+          await transport.publishCommand(doc.envelope as CommandEnvelope, { queue: doc.destination ?? doc.routingKey });
         } else {
-          await transport.publishEvent(owned.envelope as RmqEvent, {
-            exchange: owned.destination ?? this.options.exchange,
+          await transport.publishEvent(doc.envelope as RmqEvent, {
+            exchange: doc.destination ?? this.options.exchange,
             mandatory: false,
           });
         }
@@ -422,15 +411,15 @@ export class OutboxRelayService
         publishedCount++;
       } catch (error) {
         const failNow = new Date();
-        const attempts = owned.attempts + 1;
+        const attempts = doc.attempts + 1;
         const safeError = formatOutboxError(error, {
           attempt: attempts,
           at: failNow,
         });
         this.logger.warn('Outbox publish failed', {
-          eventId: owned._id,
+          eventId: doc._id,
           source,
-          routingKey: owned.routingKey,
+          routingKey: doc.routingKey,
           ...safeError,
         });
         const backoffMs = Math.min(
@@ -462,6 +451,7 @@ export class OutboxRelayService
       }
     }
 
+    if (publishedCount === this.options.relay.batchSize) this.backlog = true;
     return publishedCount;
   }
 

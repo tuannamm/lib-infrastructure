@@ -15,6 +15,7 @@ export const INBOX_TTL_SECONDS = 30 * 24 * 60 * 60;
 export const DEFAULT_EXCHANGE = 'pm.events';
 export const DEFAULT_RELAY_INTERVAL_MS = 500;
 export const DEFAULT_RELAY_BATCH_SIZE = 50;
+export const DEFAULT_RELAY_BACKLOG_INTERVAL_MS = 0;
 export const DEFAULT_RELAY_LEASE_MS = 30_000;
 export const DEFAULT_RELAY_MAX_BACKOFF_MS = 300_000;
 export const DEFAULT_RELAY_BASE_BACKOFF_MS = 1_000;
@@ -98,6 +99,8 @@ export interface OutboxRecord<TData = unknown> {
 
 export interface EventRelayOptions {
   intervalMs?: number;
+  /** Delay before the next tick after a full batch was published; set to intervalMs to disable draining. */
+  backlogIntervalMs?: number;
   batchSize?: number;
   leaseMs?: number;
   maxBackoffMs?: number;
@@ -119,6 +122,13 @@ export interface ResolvedEventPublishOptions {
 function positiveInt(name: string, value: number): number {
   if (!Number.isSafeInteger(value) || value <= 0) {
     throw new Error(`EventPublishModule ${name} must be a positive integer`);
+  }
+  return value;
+}
+
+function nonNegativeInt(name: string, value: number): number {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`EventPublishModule ${name} must be a non-negative integer`);
   }
   return value;
 }
@@ -153,6 +163,10 @@ export function resolveEventPublishOptions(
       intervalMs: positiveInt(
         'relay.intervalMs',
         relay.intervalMs ?? DEFAULT_RELAY_INTERVAL_MS,
+      ),
+      backlogIntervalMs: nonNegativeInt(
+        'relay.backlogIntervalMs',
+        relay.backlogIntervalMs ?? DEFAULT_RELAY_BACKLOG_INTERVAL_MS,
       ),
       batchSize: positiveInt(
         'relay.batchSize',

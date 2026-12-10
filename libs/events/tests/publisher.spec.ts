@@ -337,6 +337,36 @@ describe('OutboxEventPublisher (CQRS IEventPublisher)', () => {
     }
   });
 
+  it('publishAll persists integration events in bounded insertMany batches, or none when one is invalid', async () => {
+    const { app, eventBus, uow, collection, received, TaskCompletedEvent } =
+      await createHarness();
+    try {
+      const events = Array.from(
+        { length: 2500 },
+        (_, i) => new TaskCompletedEvent({ taskId: `t-${i}`, projectId: 'p' }),
+      );
+      await uow.run(async () => {
+        expect(() =>
+          eventBus.publishAll([
+            events[0],
+            new TaskCompletedEvent({ taskId: '', projectId: 'p' }),
+          ]),
+        ).toThrow(EventValidationError);
+      });
+      expect(collection.docs).toHaveLength(0);
+
+      await uow.run(async () => {
+        await eventBus.publishAll(events);
+        expect(collection.docs).toHaveLength(0);
+      });
+      expect(collection.insertManySizes).toEqual([1000, 1000, 500]);
+      expect(collection.docs.map((d) => d._id)).toEqual(events.map((e) => e.id));
+      expect(received).toHaveLength(2500);
+    } finally {
+      await app.close();
+    }
+  });
+
   it('publishAll processes mixed local and integration events in order', async () => {
     const { app, eventBus, uow, collection, received, TaskCompletedEvent } =
       await createHarness();
