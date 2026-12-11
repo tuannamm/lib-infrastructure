@@ -200,6 +200,9 @@ export class EventConsumeRuntime {
               id: envelope.activity.target.id,
               label: envelope.activity.target.label,
             },
+            ...(envelope.activity.detail !== undefined
+              ? { detail: { key: envelope.activity.detail.key, params: { ...envelope.activity.detail.params } } }
+              : {}),
             ...(envelope.activity.scope !== undefined
               ? {
                   scope: {

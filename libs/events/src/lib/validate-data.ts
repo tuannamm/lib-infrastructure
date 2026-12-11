@@ -92,6 +92,9 @@ export function validateActivityBlock(
       id: valid.target.id,
       label: valid.target.label,
     },
+    ...(valid.detail !== undefined
+      ? { detail: { key: valid.detail.key, params: { ...valid.detail.params } } }
+      : {}),
     ...(valid.scope !== undefined
       ? {
           scope: {

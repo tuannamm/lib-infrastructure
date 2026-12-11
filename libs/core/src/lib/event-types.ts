@@ -9,6 +9,10 @@ export interface ActivityBlock {
     id: string;
     label: string;
   };
+  detail?: {
+    key: string;
+    params: Record<string, string | number | boolean | null>;
+  };
   scope?: {
     projectId: string;
     label: string;
@@ -65,6 +69,28 @@ export function findActivityBlockIssues(value: unknown): string[] {
       ) {
         issues.push('activity.scope.label');
       }
+    }
+  }
+  if (value.detail !== undefined) {
+    const detail = value.detail;
+    if (!isPlainRecord(detail)) issues.push('activity.detail');
+    else {
+      if (!isNonEmptyString(detail.key) || detail.key.length > 100)
+        issues.push('activity.detail.key');
+      if (
+        !isPlainRecord(detail.params) ||
+        Object.keys(detail.params).length > 20 ||
+        Object.values(detail.params).some(
+          (v) =>
+            !(
+              v === null ||
+              typeof v === 'boolean' ||
+              (typeof v === 'number' && Number.isFinite(v)) ||
+              (typeof v === 'string' && v.length <= 200)
+            ),
+        )
+      )
+        issues.push('activity.detail.params');
     }
   }
   return issues;

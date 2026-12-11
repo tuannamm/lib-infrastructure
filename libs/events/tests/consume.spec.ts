@@ -791,6 +791,7 @@ describe('EventConsumeModule & @ConsumedEvent (unit)', () => {
           activity: {
             target: { type: 'task', id: taskId, label: 'Close ticket' },
             scope: { projectId, label: 'Alpha' },
+            detail: { key: 'task.completed', params: { title: 'Close ticket' } },
           },
           data: {
             taskId,
@@ -820,6 +821,7 @@ describe('EventConsumeModule & @ConsumedEvent (unit)', () => {
         expect(call.event.activity).toEqual({
           target: { type: 'task', id: taskId, label: 'Close ticket' },
           scope: { projectId, label: 'Alpha' },
+          detail: { key: 'task.completed', params: { title: 'Close ticket' } },
         });
         expect(call.event.data).toBeInstanceOf(TaskCompletedData);
         expect(call.event.data.taskId).toBe(taskId);
