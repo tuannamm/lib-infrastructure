@@ -28,7 +28,6 @@ import {
   EventPublishModule,
   IntegrationEvent,
   OUTBOX_COLLECTION,
-  OUTBOX_TTL_SECONDS,
   OutboxRelayService,
   resetDecoratedIntegrationEvents,
   type OutboxRecord,
@@ -195,19 +194,9 @@ describe('EventPublishModule integration (replica-set Mongo + RabbitMQ)', () => 
 
         await connection.db!.createCollection(`items_${source}`);
 
-        // Verify TTL (7 days) and FIFO indexes on real Mongo
-        const indexes = await outbox.indexes();
-        const ttlIndex = indexes.find((i) => i.key.publishedAt === 1);
-        expect(ttlIndex?.expireAfterSeconds).toBe(OUTBOX_TTL_SECONDS);
-        const fifoIndex = indexes.find(
-          (i) =>
-            i.key.source === 1 &&
-            i.key.status === 1 &&
-            i.key.createdAt === 1 &&
-            i.key.seq === 1 &&
-            i.key._id === 1,
-        );
-        expect(fifoIndex).toBeDefined();
+        // The relay creates no indexes on real Mongo (w-index-generator owns them)
+        const indexes = await outbox.indexes().catch(() => []); // collection may not exist yet
+        expect(indexes.map((i) => i.name).filter((name) => name !== '_id_')).toEqual([]);
 
         // 1. Outside transaction -> synchronous EventOutsideTransactionError
         expect(() =>

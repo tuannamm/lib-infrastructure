@@ -162,3 +162,19 @@ export function withTestInfra<T>(
   options: AcquireTestInfraOptions,
   fn: (scope: TestInfraScope) => Promise<T>,
 ): Promise<T>;
+
+export interface TestIndexSpec {
+  readonly collection: string;
+  readonly keys: Record<string, 1 | -1>;
+  readonly options?: Record<string, unknown>;
+}
+
+interface IndexableDb {
+  collection(name: string): { createIndex(keys: never, options?: never): Promise<unknown> };
+}
+
+/** Test-only helper: create the indexes a suite needs, since services create none at runtime. */
+export function createTestIndexes(
+  db: IndexableDb | { readonly db?: IndexableDb },
+  specs: readonly TestIndexSpec[],
+): Promise<void>;

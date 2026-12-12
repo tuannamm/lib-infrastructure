@@ -96,11 +96,6 @@ export abstract class MongoDBRepository<T extends object>
     });
   }
 
-  /** Explicitly create declared indexes even when automatic index creation is disabled. */
-  async ensureIndexes(): Promise<void> {
-    await this.execute(() => this.model.ensureIndexes());
-  }
-
   protected currentSession(): ClientSession | undefined {
     return getActiveTransactionSession(this.model?.db ?? this.connection);
   }

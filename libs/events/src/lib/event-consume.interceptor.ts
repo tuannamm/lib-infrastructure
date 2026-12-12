@@ -77,45 +77,19 @@ function isNonEmptyString(value: unknown): value is string {
  */
 @Injectable()
 export class EventConsumeRuntime {
-  private indexesEnsured = false;
-
   constructor(
     readonly consumer: string,
     readonly options: ResolvedEventConsumeOptions,
     private readonly moduleRef: ModuleRef,
   ) {}
 
-  async ensureIndexes(directConnection?: DatabaseConnection): Promise<void> {
-    if (this.indexesEnsured) return;
-    const connection = directConnection ?? this.resolveConnection();
-    const collection = connection?.db?.collection<InboxRecord>(INBOX_COLLECTION);
-    if (!collection) return;
-    await collection.createIndex(
-      { processedAt: 1 },
-      {
-        expireAfterSeconds: this.options.inboxTtlSeconds,
-        name: 'event_inbox_processed_ttl',
-      },
-    );
-    this.indexesEnsured = true;
-  }
-
   /**
    * Enforces that both `UnitOfWork` and the configured MongoDB `DatabaseConnection`
-   * are resolvable and that the `event_inbox` TTL index exists before startup completes.
+   * are resolvable before startup completes. Indexes (the `event_inbox` TTL) are not created here.
    */
   async assertReady(): Promise<void> {
     this.resolveUnitOfWork();
-    const collection = this.resolveInboxCollection();
-    if (this.indexesEnsured) return;
-    await collection.createIndex(
-      { processedAt: 1 },
-      {
-        expireAfterSeconds: this.options.inboxTtlSeconds,
-        name: 'event_inbox_processed_ttl',
-      },
-    );
-    this.indexesEnsured = true;
+    this.resolveInboxCollection();
   }
 
   async execute(

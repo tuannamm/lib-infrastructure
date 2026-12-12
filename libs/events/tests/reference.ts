@@ -9,7 +9,6 @@ import type {
   EventEnvelope,
   EventMutant,
   EventPublishAdapter,
-  OutboxIndexInfo,
   OutboxRecord,
   RequestContextValues,
   RunningInstance,
@@ -19,7 +18,6 @@ import {
   DEFAULT_SERVICE_NAME,
   LocalOnlyEvent,
   ROUTING_KEY_SEGMENT_RE,
-  SEVEN_DAYS_SECONDS,
   TaskCompletedData,
   TaskCompletedV2Data,
   TimeEntrySubmittedData,
@@ -159,7 +157,6 @@ export function createReferenceAdapter(
   let outbox: OutboxRecord[] = [];
   let delivered: DeliveredMessage[] = [];
   let boundExchanges = new Set<string>();
-  let outboxIndexes: OutboxIndexInfo[] = [];
   let brokerMode: BrokerMode = { kind: 'ok' };
   let failureCounts = new Map<string, number>();
   let nextRelayIndex = 0;
@@ -233,7 +230,6 @@ export function createReferenceAdapter(
       outbox = [];
       delivered = [];
       boundExchanges = new Set();
-      outboxIndexes = [];
       brokerMode = { kind: 'ok' };
       failureCounts = new Map();
       nextRelayIndex = 0;
@@ -309,19 +305,6 @@ export function createReferenceAdapter(
         }
         seenTriples.add(triple);
       }
-
-      // Ensure outbox indexes (Section 4: 7-day TTL on publishedAt).
-      outboxIndexes =
-        mutant === 'missing-ttl-index'
-          ? [{ key: { _id: 1 } }, { key: { source: 1, status: 1, createdAt: 1 } }]
-          : [
-              { key: { _id: 1 } },
-              { key: { source: 1, status: 1, createdAt: 1 } },
-              {
-                key: { publishedAt: 1 },
-                expireAfterSeconds: SEVEN_DAYS_SECONDS,
-              },
-            ];
 
       if (bindQueue) {
         boundExchanges.add(exchange);
@@ -639,15 +622,6 @@ export function createReferenceAdapter(
 
     async insertRawOutbox(record: OutboxRecord): Promise<void> {
       outbox.push(cloneRecord(record));
-    },
-
-    async listOutboxIndexes(): Promise<OutboxIndexInfo[]> {
-      return outboxIndexes.map((idx) => ({
-        key: { ...idx.key },
-        ...(idx.expireAfterSeconds !== undefined
-          ? { expireAfterSeconds: idx.expireAfterSeconds }
-          : {}),
-      }));
     },
 
     async listDelivered(): Promise<DeliveredMessage[]> {

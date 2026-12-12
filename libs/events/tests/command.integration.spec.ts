@@ -16,6 +16,8 @@ import {
   resetDecoratedIntegrationEvents, resetDecoratedOutgoingCommands,
   type ConsumedCommandEnvelope, type OutboxRecord,
 } from '../src';
+import { createTestIndexes } from '@lib-infrastructure/jest-preset/test-infra';
+import { OUTBOX_TEST_INDEXES } from './index-specs';
 
 class Data { @IsString() label!: string; }
 @Catch()
@@ -95,6 +97,7 @@ describe('command Mongo replica-set transactions', () => {
       connection = app.get(getDatabaseConnectionToken()); uow = app.get(UnitOfWork);
       const bus = app.get(CommandBus);
       const outbox = connection.db!.collection<OutboxRecord>('event_outbox');
+      await createTestIndexes(connection, OUTBOX_TEST_INDEXES);
       for (const kind of ['command', 'event'] as const) {
         const label = 'invalid-' + kind;
         let invalid!: BaseCommand<Data> | BaseEvent<Data>;

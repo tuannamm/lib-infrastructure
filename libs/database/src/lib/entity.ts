@@ -1,14 +1,13 @@
 import 'reflect-metadata';
 import type { Type } from '@nestjs/common';
 import { Schema as MongooseSchema, SchemaFactory } from '@nestjs/mongoose';
-import type { Schema, SchemaOptions, IndexDefinition, IndexOptions } from 'mongoose';
+import type { Schema, SchemaOptions } from 'mongoose';
 
 const ENTITY = Symbol('MongoDBEntity');
 const schemas = new WeakMap<Type, Map<string, Schema>>();
 
 export interface EntityOptions extends Omit<SchemaOptions, 'collection'> {
   collection?: string;
-  indexes?: { fields: IndexDefinition; options?: IndexOptions }[];
 }
 
 export function validateCollection(collection: string): void {
@@ -26,9 +25,8 @@ export function validateCollection(collection: string): void {
 export function Entity(options: EntityOptions = {}): ClassDecorator {
   if (options.collection !== undefined) validateCollection(options.collection);
   return (target) => {
-    const { indexes, ...schemaOptions } = options;
-    const resolved = { bufferCommands: false, ...schemaOptions };
-    Reflect.defineMetadata(ENTITY, { ...resolved, indexes }, target);
+    const resolved = { bufferCommands: false, ...options };
+    Reflect.defineMetadata(ENTITY, resolved, target);
     MongooseSchema(resolved)(target);
   };
 }
@@ -48,9 +46,6 @@ export function getEntityDefinition<T>(entity: Type<T>, collectionOverride?: str
   if (!schema) {
     schema = SchemaFactory.createForClass(entity);
     schema.set('collection', collection);
-    for (const index of options.indexes ?? []) {
-      schema.index(index.fields, index.options);
-    }
     definitions.set(collection, schema);
   }
   return { collection, schema: schema as Schema<T> };

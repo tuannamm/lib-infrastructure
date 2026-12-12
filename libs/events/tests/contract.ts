@@ -37,11 +37,6 @@ export interface DeliveredMessage {
   receivedAt: number;
 }
 
-export interface OutboxIndexInfo {
-  key: Record<string, number>;
-  expireAfterSeconds?: number;
-}
-
 export interface RelayOptions {
   intervalMs?: number;
   batchSize?: number;
@@ -75,7 +70,6 @@ export type EventMutant =
   | 'relay-skip-failed'
   | 'allow-outside-tx'
   | 'mark-before-publish'
-  | 'missing-ttl-index'
   | 'ignore-missing-service-name'
   | 'allow-duplicate-event';
 
@@ -144,8 +138,6 @@ export interface EventPublishAdapter {
   listOutbox(): Promise<OutboxRecord[]>;
   /** Insert a raw document into 'event_outbox' (for source-isolation tests). */
   insertRawOutbox(record: OutboxRecord): Promise<void>;
-  /** Inspect indexes declared on 'event_outbox'. */
-  listOutboxIndexes(): Promise<OutboxIndexInfo[]>;
   /** Messages delivered to the catch-all '#' queue on the exchange. */
   listDelivered(): Promise<DeliveredMessage[]>;
   /** Control simulated broker latency, outage, per-event failures, or crash-after-publish. */

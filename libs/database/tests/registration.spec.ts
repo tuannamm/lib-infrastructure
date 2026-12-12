@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { DatabaseModule, Entity, Field, MongoDBRepository } from '../src';
 import { getEntityDefinition } from '../src/lib/entity';
 
-@Entity({ indexes: [{ fields: { tenant: 1, code: 1 }, options: { unique: true } }] })
+@Entity()
 class Entry {
   @Field({ type: String, required: true })
   _id!: string;
@@ -19,7 +19,7 @@ class EntryRepository extends MongoDBRepository<Entry> {
   readonly entity = Entry;
 }
 
-test('dynamic collection schemas are explicit, cached per collection and preserve string ids and compound indexes', () => {
+test('dynamic collection schemas are explicit, cached per collection and preserve string ids', () => {
   assert.throws(() => getEntityDefinition(Entry), /supplied at repository registration/);
   const first = getEntityDefinition(Entry, 'entries_a');
   const second = getEntityDefinition(Entry, 'entries_b');
@@ -28,8 +28,6 @@ test('dynamic collection schemas are explicit, cached per collection and preserv
   assert.equal(first.schema.get('collection'), 'entries_a');
   assert.equal(second.schema.get('collection'), 'entries_b');
   assert.equal(first.schema.path('_id').instance, 'String');
-  assert.deepEqual(first.schema.indexes()[0][0], { tenant: 1, code: 1 });
-  assert.equal(first.schema.indexes()[0][1].unique, true);
 });
 
 test('registration validates runtime collection values and rejects conflicting repository overrides', () => {

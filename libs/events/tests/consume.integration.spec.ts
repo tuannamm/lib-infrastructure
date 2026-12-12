@@ -33,7 +33,6 @@ import {
   EventConsumeModule,
   EventPublishModule,
   INBOX_COLLECTION,
-  INBOX_TTL_SECONDS,
   IntegrationEvent,
   OUTBOX_COLLECTION,
   resetDecoratedIntegrationEvents,
@@ -149,7 +148,7 @@ describe('EventConsumeModule integration (real MongoDB replica set)', () => {
   });
 
   it(
-    'creates 30-day TTL index on processedAt, strips extra fields, deduplicates sequential and concurrent deliveries, and keeps plain @EventPattern unchanged',
+    'creates no inbox index, strips extra fields, deduplicates sequential and concurrent deliveries, and keeps plain @EventPattern unchanged',
     async () => {
       const consumerName = `svc-consume-${randomUUID().slice(0, 8)}`;
       const progressCollectionName = `progress_${consumerName}`;
@@ -221,11 +220,9 @@ describe('EventConsumeModule integration (real MongoDB replica set)', () => {
         const progress = connection.db!.collection(progressCollectionName);
         await connection.db!.createCollection(progressCollectionName);
 
-        // 1. TTL index on processedAt exists with 30-day default
-        const indexes = await inbox.indexes();
-        const ttlIndex = indexes.find((idx) => idx.key.processedAt === 1);
-        expect(ttlIndex).toBeDefined();
-        expect(ttlIndex?.expireAfterSeconds).toBe(INBOX_TTL_SECONDS);
+        // 1. The runtime creates no inbox index (w-index-generator owns the TTL index)
+        const indexes = await inbox.indexes().catch(() => []); // collection may not exist yet
+        expect(indexes.find((idx) => idx.key.processedAt === 1)).toBeUndefined();
 
         // 2. Extra publisher fields ignored/stripped & sequential dedupe
         const taskId = randomUUID();
@@ -518,10 +515,9 @@ describe('EventConsumeModule integration (real MongoDB replica set)', () => {
   );
 
   it(
-    'supports custom inboxTtlSeconds and isolates inbox keys across distinct SERVICE_NAME consumers',
+    'isolates inbox keys across distinct SERVICE_NAME consumers',
     async () => {
       const customDbUri = infra!.mongo!.databaseUri('custom');
-      const customTtl = 7_200;
 
       const makeApp = async (serviceName: string) => {
         process.env.SERVICE_NAME = serviceName;
@@ -546,7 +542,7 @@ describe('EventConsumeModule integration (real MongoDB replica set)', () => {
         @Module({
           imports: [
             DatabaseModule.forRoot({ uri: customDbUri }),
-            EventConsumeModule.forRoot({ inboxTtlSeconds: customTtl }),
+            EventConsumeModule.forRoot(),
           ],
           controllers: [ServiceConsumer],
         })
@@ -569,9 +565,6 @@ describe('EventConsumeModule integration (real MongoDB replica set)', () => {
           getDatabaseConnectionToken(),
         );
         const inbox = connection.db!.collection<InboxRecord>(INBOX_COLLECTION);
-        const indexes = await inbox.indexes();
-        const ttlIndex = indexes.find((idx) => idx.key.processedAt === 1);
-        expect(ttlIndex?.expireAfterSeconds).toBe(customTtl);
 
         const sharedEnvelope = makeTaskCompletedEnvelope();
         await svcA.server.dispatchEvent('task.completed', sharedEnvelope);

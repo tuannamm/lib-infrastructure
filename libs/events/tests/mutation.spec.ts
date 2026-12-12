@@ -87,10 +87,6 @@ const MUTANTS: ReadonlyArray<{ mutant: EventMutant; killedBy: string }> = [
       'relay crash after broker publish before markPublished redelivers after lease expiry (at-least-once)',
   },
   {
-    mutant: 'missing-ttl-index',
-    killedBy: 'event_outbox has a 7-day TTL index on publishedAt',
-  },
-  {
     mutant: 'ignore-missing-service-name',
     killedBy: 'missing or blank SERVICE_NAME fails boot',
   },

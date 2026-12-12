@@ -159,33 +159,15 @@ describe('OutboxRelayService', () => {
       expect(collection.docs[0]).toMatchObject({ status: 'pending', attempts: 1 });
       expect(await relay.processBatch()).toBe(0);
       expect(publishCommand).toHaveBeenCalledTimes(1);
-      expect(collection.createdIndexes).toContainEqual({
-        spec: { source: 1, kind: 1, destination: 1, status: 1, createdAt: 1, seq: 1, _id: 1 },
-        options: { name: 'event_outbox_source_kind_destination_status_fifo' },
-      });
     } finally { await app.close(); }
   });
 
-  it('creates FIFO and 7-day TTL indexes on init', async () => {
+  it('creates no indexes on init (w-index-generator owns them)', async () => {
     const collection = new InMemoryOutboxCollection();
     const publishEvent = jest.fn().mockResolvedValue(undefined);
     const { app } = await bootRelay({ collection, publishEvent });
     try {
-      const ttl = collection.createdIndexes.find(
-        (idx) => idx.spec.publishedAt === 1,
-      );
-      expect(ttl).toBeDefined();
-      expect(ttl?.options?.expireAfterSeconds).toBe(7 * 24 * 60 * 60);
-
-      const fifo = collection.createdIndexes.find(
-        (idx) =>
-          idx.spec.source === 1 &&
-          idx.spec.status === 1 &&
-          idx.spec.createdAt === 1 &&
-          idx.spec.seq === 1 &&
-          idx.spec._id === 1,
-      );
-      expect(fifo).toBeDefined();
+      expect(collection.createdIndexes).toEqual([]);
     } finally {
       await app.close();
     }

@@ -28,9 +28,7 @@ export {
 } from './lib/errors';
 export {
   INBOX_COLLECTION,
-  INBOX_TTL_SECONDS,
   OUTBOX_COLLECTION,
-  OUTBOX_TTL_SECONDS,
   type ActivityBlock,
   type ConsumedEnvelope,
   type EventActor,

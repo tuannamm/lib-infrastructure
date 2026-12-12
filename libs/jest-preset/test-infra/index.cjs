@@ -427,7 +427,20 @@ async function withTestInfra(options, fn) {
   }
 }
 
+/**
+ * Test-only: services never create indexes (w-index-generator does), so suites that depend on
+ * unique, TTL or query-plan indexes create exactly the ones they need in their own setup.
+ * `db` is a MongoDB `Db` or a Mongoose connection; specs run sequentially.
+ */
+async function createTestIndexes(db, specs) {
+  const target = db.db ?? db;
+  for (const { collection, keys, options } of specs) {
+    await target.collection(collection).createIndex(keys, options ?? {});
+  }
+}
+
 module.exports = {
+  createTestIndexes,
   reapExpiredTestScopes,
   ALL_SERVICES,
   SHARED_CONTAINERS,

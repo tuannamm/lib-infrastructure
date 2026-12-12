@@ -10,8 +10,6 @@ export const INBOX_COLLECTION = 'event_inbox';
 export const EVENT_PUBLISH_OPTIONS = Symbol('EVENT_PUBLISH_OPTIONS');
 export const EVENT_CONSUME_OPTIONS = Symbol('EVENT_CONSUME_OPTIONS');
 
-export const OUTBOX_TTL_SECONDS = 7 * 24 * 60 * 60;
-export const INBOX_TTL_SECONDS = 30 * 24 * 60 * 60;
 export const DEFAULT_EXCHANGE = 'pm.events';
 export const DEFAULT_RELAY_INTERVAL_MS = 500;
 export const DEFAULT_RELAY_BATCH_SIZE = 50;
@@ -68,12 +66,10 @@ export interface InboxRecord {
 }
 
 export interface EventConsumeModuleOptions {
-  inboxTtlSeconds?: number;
   connectionName?: string;
 }
 
 export interface ResolvedEventConsumeOptions {
-  inboxTtlSeconds: number;
   connectionName?: string;
 }
 
@@ -191,14 +187,7 @@ export function resolveEventPublishOptions(
 export function resolveEventConsumeOptions(
   options: EventConsumeModuleOptions = {},
 ): ResolvedEventConsumeOptions {
-  const ttl = options.inboxTtlSeconds ?? INBOX_TTL_SECONDS;
-  if (!Number.isSafeInteger(ttl) || ttl <= 0) {
-    throw new Error(
-      'EventConsumeModule inboxTtlSeconds must be a positive integer',
-    );
-  }
   return {
-    inboxTtlSeconds: ttl,
     connectionName: options.connectionName,
   };
 }

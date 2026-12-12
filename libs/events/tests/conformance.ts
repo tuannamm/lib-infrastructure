@@ -13,7 +13,6 @@ import {
   DEFAULT_EXCHANGE,
   DEFAULT_SERVICE_NAME,
   ISO_UTC_MS_RE,
-  SEVEN_DAYS_SECONDS,
   UUID_V4_RE,
   delay,
   makeTaskCompletedData,
@@ -799,25 +798,6 @@ export function registerEventPublishConformance(
       assert.deepEqual(
         (await adapter.listDelivered()).map((m) => m.envelope.id),
         [f1, f2],
-      );
-    });
-
-    test('event_outbox has a 7-day TTL index on publishedAt', async () => {
-      await bootTracked({
-        serviceName: DEFAULT_SERVICE_NAME,
-        relay: { intervalMs: 60_000 },
-      });
-
-      const indexes = await adapter.listOutboxIndexes();
-      const ttl = indexes.find(
-        (idx) =>
-          idx.key.publishedAt === 1 &&
-          Object.keys(idx.key).length === 1 &&
-          idx.expireAfterSeconds === SEVEN_DAYS_SECONDS,
-      );
-      assert.ok(
-        ttl,
-        `Expected TTL index { publishedAt: 1 } with expireAfterSeconds=${SEVEN_DAYS_SECONDS}, found ${JSON.stringify(indexes)}`,
       );
     });
 

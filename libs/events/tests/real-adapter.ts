@@ -16,7 +16,6 @@ import type {
   DeliveredMessage,
   EventEnvelope,
   EventPublishAdapter,
-  OutboxIndexInfo,
   OutboxRecord,
   RequestContextValues,
   RunningInstance,
@@ -541,18 +540,6 @@ export async function createRealAdapter(): Promise<EventPublishAdapter> {
       await adminConn.db!
         .collection(OUTBOX_COLLECTION)
         .insertOne(record as any);
-    },
-
-    async listOutboxIndexes(): Promise<OutboxIndexInfo[]> {
-      const indexes = await adminConn.db!
-        .collection(OUTBOX_COLLECTION)
-        .indexes();
-      return indexes.map((idx) => ({
-        key: idx.key as Record<string, number>,
-        ...(idx.expireAfterSeconds !== undefined
-          ? { expireAfterSeconds: idx.expireAfterSeconds }
-          : {}),
-      }));
     },
 
     async listDelivered(): Promise<DeliveredMessage[]> {

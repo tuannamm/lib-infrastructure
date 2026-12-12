@@ -34,7 +34,6 @@ import {
   ConsumedEvent,
   EventConsumeModule,
   INBOX_COLLECTION,
-  INBOX_TTL_SECONDS,
   type ConsumedEnvelope,
   type InboxRecord,
 } from '../src';
@@ -261,21 +260,8 @@ describe('EventConsumeModule & @ConsumedEvent (unit)', () => {
     }
   });
 
-  it('exports INBOX_COLLECTION and 30-day INBOX_TTL_SECONDS constants', () => {
+  it('exports the INBOX_COLLECTION constant', () => {
     expect(INBOX_COLLECTION).toBe('event_inbox');
-    expect(INBOX_TTL_SECONDS).toBe(30 * 24 * 60 * 60);
-  });
-
-  it('rejects invalid inboxTtlSeconds options', () => {
-    expect(() => EventConsumeModule.forRoot({ inboxTtlSeconds: 0 })).toThrow(
-      /inboxTtlSeconds/,
-    );
-    expect(() =>
-      EventConsumeModule.forRoot({ inboxTtlSeconds: -10 }),
-    ).toThrow(/inboxTtlSeconds/);
-    expect(() =>
-      EventConsumeModule.forRoot({ inboxTtlSeconds: 1.5 }),
-    ).toThrow(/inboxTtlSeconds/);
   });
 
   describe('boot validation', () => {
@@ -427,58 +413,27 @@ describe('EventConsumeModule & @ConsumedEvent (unit)', () => {
       },
     );
 
-    it('creates TTL index on processedAt at boot with default and custom TTL', async () => {
-      const inboxDefault = new InMemoryInboxCollection();
-      const uowDefault = new TransactionalFakeUnitOfWork();
+    it('creates no inbox index at boot', async () => {
+      const inbox = new InMemoryInboxCollection();
+      const uow = new TransactionalFakeUnitOfWork();
 
       @Module({
         imports: [EventConsumeModule.forRoot()],
         providers: [
           {
             provide: getDatabaseConnectionToken(),
-            useValue: createFakeInboxConnection(inboxDefault),
+            useValue: createFakeInboxConnection(inbox),
           },
-          { provide: UnitOfWork, useValue: uowDefault },
+          { provide: UnitOfWork, useValue: uow },
         ],
       })
-      class DefaultTtlApp {}
+      class DefaultApp {}
 
-      const app1 = await bootApp(DefaultTtlApp);
+      const app1 = await bootApp(DefaultApp);
       await app1.init();
       await app1.close();
 
-      expect(inboxDefault.createdIndexes).toContainEqual({
-        spec: { processedAt: 1 },
-        options: expect.objectContaining({
-          expireAfterSeconds: INBOX_TTL_SECONDS,
-        }),
-      });
-
-      const inboxCustom = new InMemoryInboxCollection();
-      const uowCustom = new TransactionalFakeUnitOfWork();
-
-      @Module({
-        imports: [EventConsumeModule.forRoot({ inboxTtlSeconds: 3600 })],
-        providers: [
-          {
-            provide: getDatabaseConnectionToken(),
-            useValue: createFakeInboxConnection(inboxCustom),
-          },
-          { provide: UnitOfWork, useValue: uowCustom },
-        ],
-      })
-      class CustomTtlApp {}
-
-      const app2 = await bootApp(CustomTtlApp);
-      await app2.init();
-      await app2.close();
-
-      expect(inboxCustom.createdIndexes).toContainEqual({
-        spec: { processedAt: 1 },
-        options: expect.objectContaining({
-          expireAfterSeconds: 3600,
-        }),
-      });
+      expect(inbox.createdIndexes).toEqual([]);
     });
 
     it('fails at boot when an inherited @ConsumedEvent has invalid data or version', async () => {
@@ -626,7 +581,7 @@ describe('EventConsumeModule & @ConsumedEvent (unit)', () => {
       }
     });
 
-    it('fails at boot when DatabaseModule / connection or UnitOfWork is missing, or connectionName is unknown, or TTL index creation fails', async () => {
+    it('fails at boot when DatabaseModule / connection or UnitOfWork is missing, or connectionName is unknown', async () => {
       @Controller()
       class Consumer {
         @ConsumedEvent({
@@ -684,29 +639,6 @@ describe('EventConsumeModule & @ConsumedEvent (unit)', () => {
       class MissingUowApp {}
 
       await expect(bootApp(MissingUowApp)).rejects.toThrow(/UnitOfWork/i);
-
-      // 4. createIndex fails during boot
-      const failingInbox = new InMemoryInboxCollection();
-      failingInbox.createIndex = async () => {
-        throw new Error('index-build-denied');
-      };
-
-      @Module({
-        imports: [EventConsumeModule.forRoot()],
-        controllers: [Consumer],
-        providers: [
-          {
-            provide: getDatabaseConnectionToken(),
-            useValue: createFakeInboxConnection(failingInbox),
-          },
-          { provide: UnitOfWork, useValue: uow },
-        ],
-      })
-      class FailingIndexApp {}
-
-      await expect(bootApp(FailingIndexApp)).rejects.toThrow(
-        /index-build-denied/,
-      );
     });
   });
 

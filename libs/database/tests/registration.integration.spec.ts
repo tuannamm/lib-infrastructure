@@ -14,12 +14,13 @@ import {
   MongoDBRepository,
   UnitOfWork,
 } from '../src';
+import { createTestIndexes } from '@lib-infrastructure/jest-preset/test-infra';
 
 const uri = process.env.DATABASE_TEST_MONGO_URI!;
 
-@Entity({
-  indexes: [{ fields: { tenant: 1, code: 1 }, options: { unique: true, name: 'tenant_code' } }],
-})
+const tenantCode = { keys: { tenant: 1, code: 1 }, options: { unique: true, name: 'tenant_code' } } as const;
+
+@Entity()
 class Entry {
   @Field({ type: String, required: true })
   _id!: string;
@@ -58,7 +59,7 @@ test('one decorated entity uses independent collections in simultaneous apps wit
       const collection = `runtime_entries_${index === 0 ? 'a' : 'b'}`;
       await connection.createCollection(collection);
       assert.equal((await connection.collection(collection).indexes()).some(i => i.name === 'tenant_code'), false);
-      await app.get(EntryRepository).ensureIndexes();
+      await createTestIndexes(connection, [{ collection, ...tenantCode }]);
       const indexes = await connection.collection(collection).indexes();
       assert.deepEqual(indexes.find(i => i.name === 'tenant_code')?.key, { tenant: 1, code: 1 });
       assert.equal(indexes.find(i => i.name === 'tenant_code')?.unique, true);
@@ -93,7 +94,7 @@ test('dynamic string repositories propagate sessions through every CRUD operatio
   const uow = app.get(UnitOfWork);
   try {
     await connection.createCollection('transaction_entries');
-    await repository.ensureIndexes();
+    await createTestIndexes(connection, [{ collection: 'transaction_entries', ...tenantCode }]);
     const id = randomUUID();
     await uow.run(async () => {
       await repository.create({ _id: id, tenant: 't', code: 'committed' });
@@ -167,8 +168,8 @@ test('real connections reject conflicting entity and collection registrations ac
   }
 }, 15000);
 
-test('static collections support string ids and entity compound indexes through ensureIndexes', async () => {
-  @Entity({ collection: 'static_strings', indexes: [{ fields: { code: 1 }, options: { unique: true } }] })
+test('static collections support string ids and unique conflicts from test-created indexes', async () => {
+  @Entity({ collection: 'static_strings' })
   class StaticEntry {
     @Field({ type: String })
     _id!: string;
@@ -187,7 +188,7 @@ test('static collections support string ids and entity compound indexes through 
   const connection = app.get<Connection>(getConnectionToken());
   try {
     const repository = app.get(StaticRepository);
-    await repository.ensureIndexes();
+    await createTestIndexes(connection, [{ collection: 'static_strings', keys: { code: 1 }, options: { unique: true } }]);
     const id = randomUUID();
     assert.equal((await repository.create({ _id: id, code: 'one' }))._id, id);
     assert.equal((await repository.findById(id))?.code, 'one');

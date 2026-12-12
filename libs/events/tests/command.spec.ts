@@ -168,10 +168,7 @@ describe('commands', () => {
     const app = await NestFactory.create(App, { logger: false, abortOnError: false });
     try {
       await app.init();
-      expect(collection.createdIndexes).toContainEqual({
-        spec: { source: 1, destination: 1, status: 1, createdAt: 1, seq: 1, _id: 1 },
-        options: { name: 'event_outbox_source_destination_status_fifo' },
-      });
+      expect(collection.createdIndexes).toEqual([]);
       const bus = app.get(CommandBus);
       await uow.run(async () => {
         bus.send(new X({ label: 'x1' })); bus.send(new X({ label: 'x2' })); bus.send(new Y({ label: 'y1' }));

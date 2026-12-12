@@ -181,9 +181,9 @@ class EventConsumeBootstrap implements OnModuleInit {
  * Transactional inbox event consumption module for NestJS microservice `@ConsumedEvent` handlers.
  *
  * Requires `DatabaseModule` (`UnitOfWork` + MongoDB replica-set connection) and
- * a non-blank `SERVICE_NAME` environment variable. Creates the `event_inbox`
- * TTL index on `processedAt` (default 30 days) at boot and validates all
- * `@ConsumedEvent` handler declarations before listeners start.
+ * a non-blank `SERVICE_NAME` environment variable. Validates all
+ * `@ConsumedEvent` handler declarations before listeners start. It creates no
+ * indexes: the `event_inbox` TTL index on `processedAt` comes from `index_configs`.
  *
  * **Important:** External side effects outside MongoDB (HTTP calls, emails,
  * third-party APIs) are NOT protected by the MongoDB inbox transaction.
@@ -253,7 +253,6 @@ export class EventConsumeModule {
                 resolved,
                 moduleRef,
               );
-              await runtime.ensureIndexes(connection);
               return runtime;
             } catch (error) {
               // Nest does not invoke shutdown hooks when DI instantiation aborts;

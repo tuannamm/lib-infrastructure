@@ -20,7 +20,6 @@ import {
 import {
   EVENT_PUBLISH_OPTIONS,
   OUTBOX_COLLECTION,
-  OUTBOX_TTL_SECONDS,
   type OutboxRecord,
   type CommandEnvelope,
   type CommandTransport,
@@ -72,7 +71,6 @@ export class OutboxRelayService
 
   async onModuleInit(): Promise<void> {
     this.stopping = false;
-    await this.ensureIndexes();
     this.transport = this.resolveTransport();
     if (this.transport) {
       this.scheduleNextTick();
@@ -137,30 +135,6 @@ export class OutboxRelayService
       return this.ownedRabbitMQ;
     }
     return undefined;
-  }
-
-  private async ensureIndexes(): Promise<void> {
-    const collection = this.getOutboxCollection();
-    if (!collection) return;
-    await collection.createIndex(
-      { source: 1, status: 1, createdAt: 1, seq: 1, _id: 1 },
-      { name: 'event_outbox_source_status_fifo' },
-    );
-    await collection.createIndex(
-      { source: 1, destination: 1, status: 1, createdAt: 1, seq: 1, _id: 1 },
-      { name: 'event_outbox_source_destination_status_fifo' },
-    );
-    await collection.createIndex(
-      { source: 1, kind: 1, destination: 1, status: 1, createdAt: 1, seq: 1, _id: 1 },
-      { name: 'event_outbox_source_kind_destination_status_fifo' },
-    );
-    await collection.createIndex(
-      { publishedAt: 1 },
-      {
-        expireAfterSeconds: OUTBOX_TTL_SECONDS,
-        name: 'event_outbox_published_ttl',
-      },
-    );
   }
 
   private scheduleNextTick(delayMs = this.options.relay.intervalMs): void {
