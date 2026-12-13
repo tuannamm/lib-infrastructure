@@ -1,3 +1,4 @@
+import * as observability from '@lib-infrastructure/observability';
 import 'reflect-metadata';
 import { Module } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
@@ -112,6 +113,17 @@ describe('OutboxEventPublisher (CQRS IEventPublisher)', () => {
 
     return { app, eventBus, uow, collection, received, TaskCompletedEvent };
   }
+
+  it('captures producer context on the outbox row without leaking it into the envelope', async () => {
+    const carrier = { traceparent: '00-12345678901234567890123456789012-1234567890123456-01', tracestate: 'vendor=value' };
+    jest.spyOn(observability, 'currentTraceContext').mockReturnValue(carrier);
+    const { app, eventBus, uow, collection, TaskCompletedEvent } = await createHarness();
+    try {
+      await uow.run(async () => eventBus.publish(new TaskCompletedEvent({ taskId: 'traced', projectId: 'project' })));
+      expect(collection.docs[0]).toMatchObject({ traceContext: carrier });
+      expect(collection.docs[0].envelope).not.toHaveProperty('traceContext');
+    } finally { await app.close(); }
+  });
 
   it('rejects an invalid envelope before enlistment and allows later valid events', async () => {
     const { app, eventBus, uow, collection, received, TaskCompletedEvent } = await createHarness();

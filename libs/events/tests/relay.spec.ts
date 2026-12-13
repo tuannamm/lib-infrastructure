@@ -1,3 +1,4 @@
+import { metrics } from '@opentelemetry/api';
 import 'reflect-metadata';
 import { Module } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
@@ -123,6 +124,36 @@ describe('OutboxRelayService', () => {
     return { app, relay: app.get(OutboxRelayService) };
   }
 
+  it('forwards persisted context, records confirm lag, and throttles the pending count to 15 seconds', async () => {
+    const carrier = { traceparent: '00-12345678901234567890123456789012-1234567890123456-01', tracestate: 'vendor=value' };
+    const collection = new InMemoryOutboxCollection();
+    collection.docs.push(Object.assign(makeDoc({ _id: 'traced' }), { traceContext: carrier }));
+    const count = jest.fn(async () => 7);
+    (collection as any).countDocuments = count;
+    const record = jest.fn();
+    const m = metrics.getMeter('test');
+    jest.spyOn(m, 'createHistogram').mockReturnValue({ record } as never);
+    jest.spyOn(metrics, 'getMeter').mockReturnValue(m);
+    const publishEvent = jest.fn(async () => undefined);
+    const { app, relay } = await bootRelay({ collection, publishEvent });
+    try {
+      await relay.processBatch();
+      expect(publishEvent.mock.calls[0][1]).toMatchObject({ traceContext: carrier });
+      expect(record).toHaveBeenCalledWith(expect.any(Number), { service: 'w-relay-test' });
+      const now = Date.now();
+      const clock = jest.spyOn(Date, 'now').mockReturnValue(now);
+      const observe = jest.fn();
+      await (relay as any).observePending({ observe });
+      await (relay as any).observePending({ observe });
+      expect(count).toHaveBeenCalledTimes(1);
+      expect(count).toHaveBeenCalledWith({ source: 'w-relay-test', status: 'pending' }, { hint: 'event_outbox_source_status_fifo', maxTimeMS: 2000 });
+      expect(observe).toHaveBeenCalledWith(7, { service: 'w-relay-test' });
+      clock.mockReturnValue(now + 15000);
+      await (relay as any).observePending({ observe });
+      expect(count).toHaveBeenCalledTimes(2);
+    } finally { jest.restoreAllMocks(); await app.close(); }
+  });
+
   it('relays a legacy outbox envelope with an ignored approval field', async () => {
     const collection = new InMemoryOutboxCollection();
     const row = makeDoc({ _id: 'legacy-approval' });
@@ -209,7 +240,7 @@ describe('OutboxRelayService', () => {
         idThird,
       ]);
       for (const call of publishEvent.mock.calls) {
-        expect(call[1]).toEqual({ exchange: 'pm.events', mandatory: false });
+        expect(call[1]).toEqual({ exchange: 'pm.events', mandatory: false, traceContext: {} });
       }
 
       for (const id of [idFirst, idSecond, idThird]) {

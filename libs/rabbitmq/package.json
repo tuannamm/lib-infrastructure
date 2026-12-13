@@ -29,7 +29,8 @@
     "@lib-infrastructure/core": "^0.0.1",
     "amqp-connection-manager": "^5.0.1",
     "amqplib": "^2.2.1",
-    "tslib": "^2.3.0"
+    "tslib": "^2.3.0",
+    "@lib-infrastructure/observability": "0.0.1"
   },
   "scripts": {
     "test": "node -e \"require('@lib-infrastructure/jest-preset/run-jest')\" -- --config jest.config.cjs --runInBand",
@@ -49,6 +50,8 @@
     "@lib-infrastructure/jest-preset": "0.0.1",
     "@types/jest": "^30.0.0",
     "jest": "^30.0.0",
-    "ts-jest": "^29.4.0"
+    "ts-jest": "^29.4.0",
+    "@opentelemetry/sdk-trace": "^3.1.2",
+    "@opentelemetry/context-async-hooks": "^3.1.2"
   }
 }

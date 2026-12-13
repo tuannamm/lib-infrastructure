@@ -29,3 +29,7 @@ export function isNonRetryableError(error: unknown): boolean {
   }
   return false;
 }
+
+const duplicates = new WeakSet<object>();
+export function markDuplicateDelivery(message: object): void { duplicates.add(message); }
+export function isDuplicateDelivery(message: object): boolean { return duplicates.has(message); }

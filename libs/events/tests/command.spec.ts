@@ -1,3 +1,4 @@
+import * as observability from '@lib-infrastructure/observability';
 import 'reflect-metadata';
 import { Controller, Module } from '@nestjs/common';
 import { ModuleRef, NestFactory } from '@nestjs/core';
@@ -104,6 +105,8 @@ describe('commands', () => {
     await expect(NestFactory.create(MissingConsumeModule, { logger: false, abortOnError: false })).rejects.toThrow('EventConsumeRuntime');
   });
   it('enlists synchronously without await; validates immediately and rejects late/outside sends', async () => {
+    const carrier = { traceparent: '00-12345678901234567890123456789012-1234567890123456-01', tracestate: 'vendor=value' };
+    jest.spyOn(observability, 'currentTraceContext').mockReturnValue(carrier);
     const Command = declare();
     const registry = new CommandRegistry();
     registry.registerAndValidate([Command], new Set([Command]), 'service-a');
@@ -120,7 +123,7 @@ describe('commands', () => {
       expect(collection.docs).toHaveLength(0);
     });
     expect(collection.docs).toHaveLength(1);
-    expect(collection.docs[0]).toMatchObject({ kind: 'command', destination: 'service-x', routingKey: 'service-x', envelope: { data: { label: 'snapshot' } } });
+    expect(collection.docs[0]).toMatchObject({ traceContext: carrier, kind: 'command', destination: 'service-x', routingKey: 'service-x', envelope: { data: { label: 'snapshot' } } });
     await expect(uow.run(async () => { bus.send(new Command({ label: 'rollback' })); throw new Error('rollback'); })).rejects.toThrow('rollback');
     expect(collection.docs).toHaveLength(1);
   });

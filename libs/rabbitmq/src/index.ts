@@ -46,3 +46,5 @@ export {
   NonRetryableError,
   isNonRetryableError,
 } from './lib/non-retryable-error';
+
+export { markDuplicateDelivery } from './lib/non-retryable-error';

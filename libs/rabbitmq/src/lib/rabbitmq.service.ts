@@ -1,3 +1,4 @@
+import { currentTraceContext, traceCarrier } from '@lib-infrastructure/observability';
 import {
   Inject,
   Injectable,
@@ -29,11 +30,13 @@ import { RabbitMQClient } from './client';
 import { RabbitMQServer } from './server';
 
 export interface PublishEventOptions {
+  traceContext?: Record<string, string>;
   exchange?: string;
   mandatory?: boolean;
 }
 
 export interface PublishCommandOptions {
+  traceContext?: Record<string, string>;
   /** Destination queue name; defaults to `command.target`. */
   queue?: string;
 }
@@ -82,7 +85,7 @@ export class RabbitMQService
     if (exchange !== this.options.exchange) {
       await this.eventPublisher.ensureTopicExchange(exchange);
     }
-    const headers: Record<string, unknown> = { [EVENT_HEADER]: 1 };
+    const headers: Record<string, unknown> = { ...traceCarrier(options.traceContext ?? currentTraceContext()), [EVENT_HEADER]: 1 };
     if (event.version !== undefined) {
       headers[EVENT_VERSION_HEADER] = event.version;
     }
@@ -113,6 +116,7 @@ export class RabbitMQService
     const pattern = commandPattern(command);
     const queue = validateQueue(options.queue ?? command.target);
     const headers: Record<string, unknown> = {
+      ...traceCarrier(options.traceContext ?? currentTraceContext()),
       [COMMAND_HEADER]: 1,
       [COMMAND_VERSION_HEADER]: command.version,
     };

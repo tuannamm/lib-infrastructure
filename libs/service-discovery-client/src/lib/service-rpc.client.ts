@@ -1,3 +1,6 @@
+import { Logger } from '@nestjs/common';
+import { context, metrics, trace, SpanKind, SpanStatusCode } from '@opentelemetry/api';
+import { W3CTraceContextPropagator } from '@opentelemetry/core';
 import {
   ClientProxyFactory,
   Transport,
@@ -173,6 +176,27 @@ export class ServiceRpcClient {
     pattern: string,
     data: TRequest,
   ): Promise<TResponse> {
+    // Core re-exports this client, so importing observability here would create a dependency cycle.
+    return trace.getTracer('project-management').startActiveSpan(`rpc.client ${pattern}`, { kind: SpanKind.CLIENT }, async span => {
+      const started = performance.now();
+      let outcome = 'ok';
+      try { return await this.sendInternal<TRequest, TResponse>(service, pattern, data); }
+      catch (error) {
+        outcome = error instanceof ServiceRpcError && /TIMEOUT/.test(error.code) ? 'timeout' : 'error';
+        span.recordException(error instanceof Error ? error : new Error(String(error)));
+        span.setStatus({ code: SpanStatusCode.ERROR });
+        throw error;
+      } finally {
+        const durationMs = performance.now() - started;
+        metrics.getMeter('project-management').createHistogram('pm_rpc_client_duration_seconds', { unit: 's' })
+          .record(durationMs / 1000, { pattern, outcome });
+        if (outcome !== 'ok' && process.env.LOG_ACCESS !== 'false')
+          new Logger('Access').log('rpc.client', { pattern, outcome, durationMs });
+        span.end();
+      }
+    });
+  }
+  private async sendInternal<TRequest, TResponse>(service: string, pattern: string, data: TRequest): Promise<TResponse> {
     if (this.closed)
       throw new ServiceRpcError('CLIENT_CLOSED', 'RPC client is closed');
     if (Date.now() >= this.expires) {
@@ -209,7 +233,7 @@ export class ServiceRpcClient {
         reject(new ServiceRpcError('RPC_TIMEOUT', 'Service RPC timed out'));
       }, this.rpcTimeout);
       try {
-        subscription = client.send<TResponse>(pattern, data).subscribe({
+        subscription = client.send<TResponse>(pattern, this.tracedPayload(data)).subscribe({
           next: (value) => {
             settled = true;
             clearTimeout(timer);
@@ -244,6 +268,16 @@ export class ServiceRpcClient {
         );
       }
     });
+  }
+  private tracedPayload(data: unknown): unknown {
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return data;
+    const carrier: Record<string, string> = {};
+    new W3CTraceContextPropagator().inject(context.active(), carrier, {
+      set: (target, key, value) => { target[key] = value; },
+    });
+    const payload = { ...data } as Record<string, unknown>;
+    delete payload.__rpcTrace;
+    return Object.keys(carrier).length ? { ...payload, __rpcTrace: carrier } : payload;
   }
   close(): void {
     this.closed = true;

@@ -20,7 +20,9 @@
         "cache": true
       },
       "test:integration": {
-        "dependsOn": [],
+        "dependsOn": [
+          "build"
+        ],
         "cache": false
       }
     }
@@ -29,7 +31,8 @@
     "@lib-infrastructure/core": "^0.0.1",
     "@lib-infrastructure/database": "^0.0.1",
     "@lib-infrastructure/rabbitmq": "^0.0.1",
-    "tslib": "^2.3.0"
+    "tslib": "^2.3.0",
+    "@lib-infrastructure/observability": "0.0.1"
   },
   "scripts": {
     "lint": "oxlint src/ tests/",
@@ -52,6 +55,8 @@
     "rxjs": "^7.8.2"
   },
   "devDependencies": {
-    "@lib-infrastructure/jest-preset": "^0.0.1"
+    "@lib-infrastructure/jest-preset": "^0.0.1",
+    "@opentelemetry/sdk-trace": "^3.1.2",
+    "@opentelemetry/context-async-hooks": "^3.1.2"
   }
 }

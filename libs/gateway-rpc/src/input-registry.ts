@@ -27,6 +27,7 @@ import {
 import { PatternHandler } from '@nestjs/microservices/enums/pattern-handler.enum';
 import { RequestContext, type EventActor } from '@lib-infrastructure/core';
 import { Observable } from 'rxjs';
+import { JsonLogger, instruments, RPC_TRACE_FIELD, rpcOutcome, transportObservable } from '@lib-infrastructure/observability';
 import { RESERVED_KEYS } from './contract';
 import { invalidFields } from './errors';
 import { assertDtoKeys, parseGatewayInput } from './parse';
@@ -107,9 +108,21 @@ export class GatewayRequestContextInterceptor implements NestInterceptor {
       ...(requestId !== undefined ? { requestId } : {}),
       ...(actor !== undefined ? { actor } : {}),
     };
-    return new Observable((subscriber) =>
-      RequestContext.run(context, () => next.handle().subscribe(subscriber)),
-    );
+    const pattern = String(ctx.switchToRpc().getContext?.()?.getPattern?.() ??
+      Reflect.getMetadata(PATTERN_METADATA, ctx.getHandler?.() ?? {})?.[0] ?? 'unknown');
+    return new Observable(subscriber => {
+      const started = performance.now();
+      return transportObservable(`rpc.server ${pattern}`, record?.[RPC_TRACE_FIELD],
+        () => new Observable(inner => RequestContext.run(context, () => next.handle().subscribe(inner))),
+        {}, error => RequestContext.run(context, () => {
+          const outcome = error === undefined ? 'ok' : rpcOutcome(error);
+          const durationMs = performance.now() - started;
+          instruments().rpcServerDuration.record(durationMs / 1000, { pattern, outcome });
+          if (process.env.LOG_ACCESS !== 'false')
+            new JsonLogger('Access').log('rpc.server', { pattern, outcome, durationMs });
+        }),
+      ).subscribe(subscriber);
+    });
   }
 }
 

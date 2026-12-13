@@ -1,3 +1,4 @@
+import { currentTraceContext } from '@lib-infrastructure/observability';
 import { Inject, Injectable } from '@nestjs/common';
 import { ModuleRef } from '@nestjs/core';
 import { isValidEventActor } from '@lib-infrastructure/core';
@@ -45,6 +46,7 @@ export class CommandBus {
     }
     const now = new Date();
     const record: OutboxRecord = {
+      traceContext: currentTraceContext(),
       _id: envelope.id, seq: new Types.ObjectId(), kind: 'command',
       source: this.registry.source, destination: this.registry.queueFor(meta.target),
       routingKey: this.registry.queueFor(meta.target), envelope,

@@ -23,5 +23,5 @@ export interface GatewayRpcError {
 export interface ValidationErrorDetails {
   fields: string[];
 }
-export const RESERVED_KEYS = ['user', 'requestId', 'idempotencyKey'] as const;
+export const RESERVED_KEYS = ['user', 'requestId', 'idempotencyKey', '__rpcTrace'] as const;
 export const UNSAFE_KEYS = ['__proto__', 'constructor', 'prototype'] as const;

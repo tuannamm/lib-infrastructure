@@ -1,5 +1,6 @@
-import { toSafeErrorSummary } from '@lib-infrastructure/core';
-import { isNonRetryableError } from './non-retryable-error';
+import { RequestContext, toSafeErrorSummary } from '@lib-infrastructure/core';
+import { JsonLogger, instruments, transportObservable, withProducerContext } from '@lib-infrastructure/observability';
+import { isDuplicateDelivery, isNonRetryableError } from './non-retryable-error';
 import { randomUUID } from 'node:crypto';
 import {
   Server,
@@ -62,6 +63,7 @@ export class RabbitMQServer extends ServerRMQ {
   private rawChannel?: Channel;
   private readonly closedChannels = new WeakSet<Channel>();
   private readonly settled = new WeakSet<object>();
+  private readonly deliveries = new WeakMap<object, { started: number; requestId?: string }>();
   private readonly consumerTag = `rabbitmq-${randomUUID()}`;
   private listening?: Promise<void>;
   private readonly eventPatterns = new Set<string>();
@@ -148,7 +150,13 @@ export class RabbitMQServer extends ServerRMQ {
 
   private wrapHandler(callback: MessageHandler): MessageHandler {
     return async (data: unknown, context: RmqContext) =>
-      defer(() => {
+      transportObservable(`consume ${context.getPattern()}`, context.getMessage()?.properties?.headers, () => defer(() => {
+        const message = context.getMessage();
+        const correlationId = (data as { correlationId?: unknown } | null)?.correlationId;
+        this.deliveries.set(message, {
+          started: this.deliveries.get(message)?.started ?? performance.now(),
+          requestId: typeof correlationId === 'string' ? correlationId : message.properties?.correlationId,
+        });
         this.active++;
         return defer(() => Promise.resolve(callback(data, context))).pipe(
           mergeMap((result) => this.transformToObservable(result)),
@@ -169,7 +177,7 @@ export class RabbitMQServer extends ServerRMQ {
             if (this.active === 0) this.drained?.();
           }),
         );
-      });
+      }));
   }
 
   override addHandler(
@@ -318,6 +326,7 @@ export class RabbitMQServer extends ServerRMQ {
       this.ready = false;
       return super.handleMessage(message, channel);
     }
+    this.deliveries.set(message, { started: performance.now(), requestId: message.properties.correlationId });
     const headers = message.properties.headers ?? {};
     if (headers[COMMAND_HEADER] !== undefined) {
       return this.handleCommandMessage(message, channel, headers);
@@ -450,6 +459,7 @@ export class RabbitMQServer extends ServerRMQ {
     const channel = context.getChannelRef() as Channel;
     const message = context.getMessage() as ConsumeMessage;
     if (this.settled.has(message) || this.closedChannels.has(channel)) return;
+    let outcome = success ? (isDuplicateDelivery(message) ? 'duplicate' : 'ack') : 'dlq';
     try {
       const event = this.events.get(message);
       const command = this.commands.get(message);
@@ -461,6 +471,7 @@ export class RabbitMQServer extends ServerRMQ {
           !terminal &&
           !nonRetryable &&
           count < this.config.retryDelaysMs.length;
+        outcome = retry ? 'retry' : 'dlq';
         const headers = {
           ...message.properties.headers,
           ...(isCommand ? { [COMMAND_HEADER]: 1 } : { [EVENT_HEADER]: 1 }),
@@ -486,7 +497,7 @@ export class RabbitMQServer extends ServerRMQ {
               }
             : {}),
         };
-        await this.eventPublisher.publish(
+        await withProducerContext(message.properties.headers, () => this.eventPublisher.publish(
           retry ? '' : this.config.dlx,
           retry
             ? retryQueueName(
@@ -501,19 +512,33 @@ export class RabbitMQServer extends ServerRMQ {
             correlationId: message.properties.correlationId,
             headers,
           },
-        );
+        ), 'messaging.transfer');
         // Never ACK before confirm + successful mandatory routing of the replacement.
         if (!this.closedChannels.has(channel)) channel.ack(message);
       } else if (success) channel.ack(message);
       else channel.nack(message, false, false); // RPC and legacy event behavior.
       this.settled.add(message);
+      instruments().consumerMessages.add(1, {
+        service: process.env.OTEL_SERVICE_NAME || process.env.SERVICE_NAME || 'unknown',
+        queue: this.config.queue, outcome,
+      });
     } catch {
+      outcome = 'retry';
       this.logger.warn(
         'Settlement failed; leaving message unacknowledged for redelivery',
       );
       this.ready = false;
       // Closing requeues unacknowledged deliveries and lets the connection manager recover.
       await channel.close().catch(() => undefined);
+    }
+    if (process.env.LOG_ACCESS !== 'false') {
+      const delivery = this.deliveries.get(message);
+      RequestContext.run({ requestId: delivery?.requestId ?? message.properties?.correlationId ?? RequestContext.current()?.requestId }, () =>
+        new JsonLogger('Access').log('consume', {
+          routingKey: context.getPattern(), queue: this.config.queue, outcome,
+          durationMs: Math.max(0, performance.now() - (delivery?.started ?? performance.now())),
+        }),
+      );
     }
   }
 

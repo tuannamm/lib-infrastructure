@@ -17,7 +17,7 @@ import {
   getUnitOfWorkToken,
   type DatabaseConnection,
 } from '@lib-infrastructure/database';
-import { NonRetryableError } from '@lib-infrastructure/rabbitmq';
+import { markDuplicateDelivery, NonRetryableError } from '@lib-infrastructure/rabbitmq';
 import { defer, lastValueFrom, type Observable } from 'rxjs';
 import {
   getConsumedEventMetadata,
@@ -249,6 +249,8 @@ export class EventConsumeRuntime {
           });
         } catch (error) {
           if (error instanceof DuplicateEventError) {
+            const message = ctx.switchToRpc().getContext?.()?.getMessage?.();
+            if (message && typeof message === 'object') markDuplicateDelivery(message);
             return undefined;
           }
           throw error;

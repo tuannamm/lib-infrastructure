@@ -76,6 +76,7 @@ export interface ResolvedEventConsumeOptions {
 export type OutboxStatus = 'pending' | 'published';
 
 export interface OutboxRecord<TData = unknown> {
+  traceContext?: Record<string, string>;
   _id: string;
   seq?: Types.ObjectId;
   source: string;

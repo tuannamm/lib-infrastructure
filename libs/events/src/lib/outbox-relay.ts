@@ -1,3 +1,4 @@
+import { instruments, meter, withProducerContext } from '@lib-infrastructure/observability';
 import { randomUUID } from 'node:crypto';
 import {
   Inject,
@@ -59,6 +60,21 @@ export class OutboxRelayService
   private backlog = false;
   private transport?: EventTransport;
   private ownedRabbitMQ?: RabbitMQService;
+  private readonly pendingGauge = meter('project-management').createObservableGauge('pm_outbox_pending');
+  private pendingCount?: number;
+  private pendingCheckedAt = -Infinity;
+  private readonly observePending = async (result: { observe(value: number, attributes: { service: string }): void }) => {
+    const collection = this.getOutboxCollection();
+    if (!collection) return;
+    if (Date.now() - this.pendingCheckedAt >= 15_000) {
+      this.pendingCheckedAt = Date.now();
+      try {
+        // Configure event_outbox_source_status_fifo through index_configs; never scan for telemetry.
+        this.pendingCount = await collection.countDocuments({ source: this.registry.source, status: 'pending' }, { hint: 'event_outbox_source_status_fifo', maxTimeMS: 2000 });
+      } catch { return; }
+    }
+    if (this.pendingCount !== undefined) result.observe(this.pendingCount, { service: this.registry.source });
+  };
 
   constructor(
     @Inject(EVENT_PUBLISH_OPTIONS)
@@ -71,6 +87,7 @@ export class OutboxRelayService
 
   async onModuleInit(): Promise<void> {
     this.stopping = false;
+    this.pendingGauge.addCallback(this.observePending);
     this.transport = this.resolveTransport();
     if (this.transport) {
       this.scheduleNextTick();
@@ -87,6 +104,7 @@ export class OutboxRelayService
 
   private async stop(): Promise<void> {
     this.stopping = true;
+    this.pendingGauge.removeCallback(this.observePending);
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = undefined;
@@ -350,15 +368,19 @@ export class OutboxRelayService
       }
 
       try {
-        if (doc.kind === 'command') {
-          if (!transport.publishCommand) throw new Error('Command transport is unavailable');
-          await transport.publishCommand(doc.envelope as CommandEnvelope, { queue: doc.destination ?? doc.routingKey });
-        } else {
-          await transport.publishEvent(doc.envelope as RmqEvent, {
-            exchange: doc.destination ?? this.options.exchange,
-            mandatory: false,
-          });
-        }
+        await withProducerContext(doc.traceContext, async () => {
+          if (doc.kind === 'command') {
+            if (!transport.publishCommand) throw new Error('Command transport is unavailable');
+            await transport.publishCommand(doc.envelope as CommandEnvelope, { queue: doc.destination ?? doc.routingKey, traceContext: doc.traceContext ?? {} });
+          } else {
+            await transport.publishEvent(doc.envelope as RmqEvent, {
+              exchange: doc.destination ?? this.options.exchange,
+              mandatory: false,
+              traceContext: doc.traceContext ?? {},
+            });
+          }
+        });
+        instruments().outboxPublishLag.record(Math.max(0, Date.now() - doc.createdAt.getTime()) / 1000, { service: source });
         const settleNow = new Date();
         const settled = await collection.updateOne(
           {

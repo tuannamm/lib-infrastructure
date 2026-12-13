@@ -1,3 +1,4 @@
+import { currentTraceContext } from '@lib-infrastructure/observability';
 import { Inject, Injectable } from '@nestjs/common';
 import { ModuleRef } from '@nestjs/core';
 import type { IEvent, IEventPublisher } from '@nestjs/cqrs';
@@ -182,6 +183,7 @@ export class OutboxEventPublisher implements IEventPublisher<IEvent> {
 
     const now = new Date();
     const record: OutboxRecord = {
+      traceContext: currentTraceContext(),
       _id: envelope.id,
       kind: 'event',
       destination: this.options.exchange,

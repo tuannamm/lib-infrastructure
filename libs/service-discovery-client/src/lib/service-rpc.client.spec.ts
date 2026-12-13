@@ -1,3 +1,4 @@
+import { metrics, context, trace, ROOT_CONTEXT, TraceFlags } from '@opentelemetry/api';
 import { of, NEVER, throwError } from 'rxjs';
 import {
   ServiceRpcClient,
@@ -127,4 +128,23 @@ it('preserves structured 4xx remote errors while sanitizing 5xx errors', async (
   });
   expect(ServiceRpcRemoteError).toBeDefined();
   f.client.close();
+});
+
+it.each(['ok', 'error', 'timeout'])('injects W3C context and records %s labels', async outcome => {
+  const record = jest.fn();
+  const m = metrics.getMeter('test');
+  jest.spyOn(m, 'createHistogram').mockReturnValue({ record } as never);
+  jest.spyOn(metrics, 'getMeter').mockReturnValue(m);
+  const parent = trace.setSpanContext(ROOT_CONTEXT, { traceId: '12345678901234567890123456789012', spanId: '1234567890123456', traceFlags: TraceFlags.SAMPLED });
+  jest.spyOn(context, 'active').mockReturnValue(parent);
+  const f = fixture(undefined, { rpcTimeoutMs: 5 });
+  if (outcome === 'error') f.send.mockReturnValue(throwError(() => new Error('failed')));
+  if (outcome === 'timeout') f.send.mockReturnValue(NEVER);
+  try {
+    const pending = f.client.send('worker', 'list', { limit: 20 });
+    if (outcome === 'ok') await expect(pending).resolves.toEqual({ items: [] });
+    else await expect(pending).rejects.toThrow();
+    expect(f.send).toHaveBeenCalledWith('list', { limit: 20, __rpcTrace: { traceparent: '00-12345678901234567890123456789012-1234567890123456-01' } });
+    expect(record).toHaveBeenCalledWith(expect.any(Number), { pattern: 'list', outcome });
+  } finally { f.client.close(); }
 });
