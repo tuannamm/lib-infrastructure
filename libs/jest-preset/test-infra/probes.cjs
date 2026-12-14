@@ -1,7 +1,7 @@
 'use strict';
 
 const { spawnSync } = require('node:child_process');
-const { createHmac } = require('node:crypto');
+const { createHash, createHmac } = require('node:crypto');
 const { createRequire } = require('node:module');
 const { createConnection } = require('node:net');
 const path = require('node:path');
@@ -508,6 +508,261 @@ function signCentrifugoClientToken(hmacSecret, sub, options = {}) {
   return `${header}.${payload}.${sig}`;
 }
 
+const EMPTY_SHA256 =
+  'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+
+function rfc3986Encode(value) {
+  return encodeURIComponent(String(value)).replace(
+    /[!'()*]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+}
+
+function encodeS3Path(pathname) {
+  return (pathname || '/')
+    .split('/')
+    .map((segment) => rfc3986Encode(decodeURIComponent(segment)))
+    .join('/');
+}
+
+function hmacSha256(key, data) {
+  return createHmac('sha256', key).update(data).digest();
+}
+
+function sha256Hex(data) {
+  return createHash('sha256').update(data).digest('hex');
+}
+
+function signS3Request({
+  method,
+  url,
+  accessKey,
+  secretKey,
+  region = 'us-east-1',
+  payloadHash = EMPTY_SHA256,
+  now = new Date(),
+}) {
+  const parsed = new URL(url);
+  const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '');
+  const dateStamp = amzDate.slice(0, 8);
+  const canonicalUri = encodeS3Path(parsed.pathname);
+  const queryPairs = [];
+  for (const [k, v] of parsed.searchParams.entries()) {
+    queryPairs.push([rfc3986Encode(k), rfc3986Encode(v)]);
+  }
+  queryPairs.sort((a, b) =>
+    a[0] === b[0]
+      ? a[1] < b[1]
+        ? -1
+        : a[1] > b[1]
+          ? 1
+          : 0
+      : a[0] < b[0]
+        ? -1
+        : 1,
+  );
+  const canonicalQuery = queryPairs.map(([k, v]) => `${k}=${v}`).join('&');
+  const canonicalHeaders =
+    `host:${parsed.host}\n` +
+    `x-amz-content-sha256:${payloadHash}\n` +
+    `x-amz-date:${amzDate}\n`;
+  const signedHeaders = 'host;x-amz-content-sha256;x-amz-date';
+  const canonicalRequest = [
+    method.toUpperCase(),
+    canonicalUri,
+    canonicalQuery,
+    canonicalHeaders,
+    signedHeaders,
+    payloadHash,
+  ].join('\n');
+  const credentialScope = `${dateStamp}/${region}/s3/aws4_request`;
+  const stringToSign = [
+    'AWS4-HMAC-SHA256',
+    amzDate,
+    credentialScope,
+    sha256Hex(canonicalRequest),
+  ].join('\n');
+  const kDate = hmacSha256(`AWS4${secretKey}`, dateStamp);
+  const kRegion = hmacSha256(kDate, region);
+  const kService = hmacSha256(kRegion, 's3');
+  const kSigning = hmacSha256(kService, 'aws4_request');
+  const signature = hmacSha256(kSigning, stringToSign).toString('hex');
+
+  return {
+    'x-amz-content-sha256': payloadHash,
+    'x-amz-date': amzDate,
+    authorization: `AWS4-HMAC-SHA256 Credential=${accessKey}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`,
+  };
+}
+
+function s3Fetch(
+  endpoint,
+  pathAndQuery,
+  { method = 'GET', accessKey, secretKey, region = 'us-east-1', timeoutMs = 10_000 },
+) {
+  const base = endpoint.replace(/\/+$/, '');
+  const suffix = pathAndQuery.startsWith('/') ? pathAndQuery : `/${pathAndQuery}`;
+  const url = `${base}${suffix}`;
+  const headers = signS3Request({ method, url, accessKey, secretKey, region });
+  return fetch(url, {
+    method,
+    headers,
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+}
+
+async function probeMinio(endpoint, timeoutMs = 1500) {
+  try {
+    const res = await fetch(`${endpoint.replace(/\/+$/, '')}/minio/health/live`, {
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function createMinioBucket(
+  endpoint,
+  accessKey,
+  secretKey,
+  region,
+  bucket,
+  timeoutMs = 10_000,
+) {
+  const res = await s3Fetch(endpoint, `/${rfc3986Encode(bucket)}`, {
+    method: 'PUT',
+    accessKey,
+    secretKey,
+    region,
+    timeoutMs,
+  });
+  if (res.status === 200 || res.status === 204) return;
+  const text = await res.text().catch(() => '');
+  if (
+    res.status === 409 &&
+    (text.includes('BucketAlreadyOwnedByYou') ||
+      text.includes('BucketAlreadyExists'))
+  ) {
+    return;
+  }
+  throw new Error(
+    `Failed to create MinIO bucket "${bucket}" (${res.status}): ${text}`,
+  );
+}
+
+function decodeXmlEntities(value) {
+  return String(value)
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) =>
+      String.fromCodePoint(parseInt(hex, 16)),
+    )
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)))
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+function parseListObjectsV2Xml(xml) {
+  const keys = [];
+  for (const match of xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)) {
+    const keyMatch = match[1].match(/<Key>([\s\S]*?)<\/Key>/);
+    if (keyMatch) {
+      keys.push(decodeXmlEntities(keyMatch[1]));
+    }
+  }
+  const isTruncated = /<IsTruncated>\s*true\s*<\/IsTruncated>/i.test(xml);
+  const tokenMatch = xml.match(
+    /<NextContinuationToken>([\s\S]*?)<\/NextContinuationToken>/,
+  );
+  return {
+    keys,
+    isTruncated,
+    nextContinuationToken: tokenMatch ? decodeXmlEntities(tokenMatch[1]) : null,
+  };
+}
+
+async function deleteMinioBuckets(
+  endpoint,
+  accessKey,
+  secretKey,
+  region,
+  buckets,
+  timeoutMs = 15_000,
+) {
+  const uniqueBuckets = [...new Set((buckets || []).filter(Boolean))];
+  for (const bucket of uniqueBuckets) {
+    const encodedBucket = rfc3986Encode(bucket);
+    let continuationToken = null;
+    let missing = false;
+    do {
+      const query = continuationToken
+        ? `?list-type=2&continuation-token=${rfc3986Encode(continuationToken)}`
+        : '?list-type=2';
+      const listRes = await s3Fetch(endpoint, `/${encodedBucket}${query}`, {
+        method: 'GET',
+        accessKey,
+        secretKey,
+        region,
+        timeoutMs,
+      });
+      if (listRes.status === 404) {
+        missing = true;
+        break;
+      }
+      if (!listRes.ok) {
+        const text = await listRes.text().catch(() => '');
+        throw new Error(
+          `Failed to list MinIO bucket "${bucket}" (${listRes.status}): ${text}`,
+        );
+      }
+      const parsed = parseListObjectsV2Xml(await listRes.text());
+      for (let i = 0; i < parsed.keys.length; i += 20) {
+        const chunk = parsed.keys.slice(i, i + 20);
+        await Promise.all(
+          chunk.map(async (key) => {
+            const encodedKey = key.split('/').map(rfc3986Encode).join('/');
+            const delRes = await s3Fetch(
+              endpoint,
+              `/${encodedBucket}/${encodedKey}`,
+              {
+                method: 'DELETE',
+                accessKey,
+                secretKey,
+                region,
+                timeoutMs,
+              },
+            );
+            if (!delRes.ok && delRes.status !== 404) {
+              const text = await delRes.text().catch(() => '');
+              throw new Error(
+                `Failed to delete MinIO object "${bucket}/${key}" (${delRes.status}): ${text}`,
+              );
+            }
+          }),
+        );
+      }
+      continuationToken = parsed.isTruncated ? parsed.nextContinuationToken : null;
+    } while (continuationToken);
+
+    if (missing) continue;
+    const delBucketRes = await s3Fetch(endpoint, `/${encodedBucket}`, {
+      method: 'DELETE',
+      accessKey,
+      secretKey,
+      region,
+      timeoutMs,
+    });
+    if (!delBucketRes.ok && delBucketRes.status !== 404) {
+      const text = await delBucketRes.text().catch(() => '');
+      throw new Error(
+        `Failed to delete MinIO bucket "${bucket}" (${delBucketRes.status}): ${text}`,
+      );
+    }
+  }
+}
+
 async function isSharedServiceReady(
   service,
   config = getSharedInfraConfig(),
@@ -535,6 +790,8 @@ async function isSharedServiceReady(
       return probeKeycloak(config.keycloakUrl, timeoutMs);
     case 'centrifugo':
       return probeCentrifugo(config.centrifugoHttpUrl, timeoutMs);
+    case 'minio':
+      return probeMinio(config.minioEndpoint, timeoutMs);
     default:
       throw new Error(`Unknown test infrastructure service: ${String(service)}`);
   }
@@ -557,5 +814,11 @@ module.exports = {
   probeCentrifugo,
   removeCentrifugoHistories,
   signCentrifugoClientToken,
+  rfc3986Encode,
+  signS3Request,
+  probeMinio,
+  createMinioBucket,
+  deleteMinioBuckets,
+  parseListObjectsV2Xml,
   isSharedServiceReady,
 };

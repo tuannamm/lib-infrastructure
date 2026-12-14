@@ -3,7 +3,8 @@ export type TestInfraService =
   | 'rabbitmq'
   | 'redis'
   | 'keycloak'
-  | 'centrifugo';
+  | 'centrifugo'
+  | 'minio';
 
 export type TestInfraMode = 'auto' | 'shared' | 'disposable';
 
@@ -30,6 +31,11 @@ export interface SharedInfraConfig {
   readonly centrifugoWsUrl: string;
   readonly centrifugoApiKey: string;
   readonly centrifugoHmacSecret: string;
+  readonly minioPort: number;
+  readonly minioEndpoint: string;
+  readonly minioAccessKey: string;
+  readonly minioSecretKey: string;
+  readonly minioRegion: string;
 }
 
 export interface AcquireTestInfraOptions {
@@ -49,6 +55,12 @@ export interface AcquireTestInfraOptions {
     readonly insecureSkipJwksSafetyCheck?: boolean;
     readonly apiKey?: string;
     readonly hmacSecret?: string;
+  };
+  readonly minio?: {
+    readonly image?: string;
+    readonly accessKey?: string;
+    readonly secretKey?: string;
+    readonly region?: string;
   };
 }
 
@@ -112,6 +124,19 @@ export interface CentrifugoScope {
   ): string;
 }
 
+export interface MinioScope {
+  readonly shared: boolean;
+  readonly endpoint: string;
+  readonly accessKey: string;
+  readonly secretKey: string;
+  readonly region: string;
+  readonly bucket: string;
+  bucketName(subName?: string): string;
+  createBucket(name?: string): Promise<string>;
+  trackBucket(name: string): string;
+  readonly trackedBuckets: readonly string[];
+}
+
 export interface TestInfraScope {
   readonly scopeId: string;
   readonly mode: 'shared' | 'disposable' | 'mixed';
@@ -120,6 +145,7 @@ export interface TestInfraScope {
   readonly redis?: RedisScope;
   readonly keycloak?: KeycloakScope;
   readonly centrifugo?: CentrifugoScope;
+  readonly minio?: MinioScope;
   cleanup(): Promise<void>;
 }
 
@@ -144,6 +170,8 @@ export function buildScopeId(
 ): string;
 
 export function buildMongoDbName(scopeId: string, subName?: string): string;
+
+export function buildMinioBucketName(scopeId: string, subName?: string): string;
 
 export function withMongoDatabaseName(baseUri: string, dbName: string): string;
 

@@ -61,7 +61,7 @@ async function cmdUp() {
       console.log(
         `pmtest shared infra ready in ${elapsed}s ` +
           `(mongo:${config.mongoPort}, rabbitmq:${config.rabbitmqPort}/${config.rabbitmqManagementPort}, ` +
-          `redis:${config.redisPort}, keycloak:${config.keycloakPort}, centrifugo:${config.centrifugoPort})`,
+          `redis:${config.redisPort}, keycloak:${config.keycloakPort}, centrifugo:${config.centrifugoPort}, minio:${config.minioPort})`,
       );
       return;
     }

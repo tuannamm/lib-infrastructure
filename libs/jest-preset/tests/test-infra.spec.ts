@@ -1,5 +1,7 @@
 import { createHmac } from 'node:crypto';
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 
 const { sourceModuleNameMapper } = require('../src/index.cjs');
@@ -7,6 +9,7 @@ const {
   ALL_SERVICES,
   SHARED_CONTAINERS,
   acquireTestInfra,
+  buildMinioBucketName,
   buildMongoDbName,
   buildScopeId,
   getSharedInfraConfig,
@@ -14,11 +17,157 @@ const {
   withRabbitMQVhost,
 } = require('../test-infra/index.cjs');
 const {
+  createMinioBucket,
+  deleteMinioBuckets,
   encodeRespCommand,
+  parseListObjectsV2Xml,
   parseRespBuffer,
+  probeMinio,
   signCentrifugoClientToken,
   removeCentrifugoHistories,
 } = require('../test-infra/probes.cjs');
+
+function xmlEscape(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+async function withMockMinioServer(
+  fn: (ctx: {
+    endpoint: string;
+    buckets: Map<string, Map<string, string>>;
+    requests: Array<{ method: string; url: string; authorization?: string }>;
+    setHealthStatus: (code: number) => void;
+    setNextError: (status: number | null) => void;
+  }) => Promise<void>,
+): Promise<void> {
+  const buckets = new Map<string, Map<string, string>>();
+  const requests: Array<{ method: string; url: string; authorization?: string }> = [];
+  let healthStatus = 200;
+  let nextError: number | null = null;
+
+  const server = createServer((req, res) => {
+    const method = req.method || 'GET';
+    const rawUrl = req.url || '/';
+    requests.push({
+      method,
+      url: rawUrl,
+      authorization:
+        typeof req.headers.authorization === 'string'
+          ? req.headers.authorization
+          : undefined,
+    });
+
+    if (rawUrl === '/minio/health/live') {
+      res.writeHead(healthStatus).end();
+      return;
+    }
+
+    if (nextError !== null) {
+      const status = nextError;
+      nextError = null;
+      res.writeHead(status, { 'content-type': 'text/plain' }).end('Injected error');
+      return;
+    }
+
+    const parsed = new URL(rawUrl, 'http://127.0.0.1');
+    const parts = parsed.pathname.slice(1).split('/').filter(Boolean);
+    const bucket = parts[0] ? decodeURIComponent(parts[0]) : '';
+    const key =
+      parts.length > 1 ? parts.slice(1).map((p) => decodeURIComponent(p)).join('/') : '';
+
+    if (method === 'PUT' && bucket && !key) {
+      if (buckets.has(bucket)) {
+        res
+          .writeHead(409, { 'content-type': 'application/xml' })
+          .end('<Error><Code>BucketAlreadyOwnedByYou</Code></Error>');
+        return;
+      }
+      buckets.set(bucket, new Map());
+      res.writeHead(200).end();
+      return;
+    }
+
+    if (method === 'GET' && bucket && !key && parsed.searchParams.get('list-type') === '2') {
+      const store = buckets.get(bucket);
+      if (!store) {
+        res
+          .writeHead(404, { 'content-type': 'application/xml' })
+          .end('<Error><Code>NoSuchBucket</Code></Error>');
+        return;
+      }
+      const allKeys = [...store.keys()].sort();
+      const token = parsed.searchParams.get('continuation-token');
+      const remaining = token ? allKeys.filter((k) => k >= token) : allKeys;
+      const page = remaining.slice(0, 2);
+      const isTruncated = remaining.length > 2;
+      const contents = page
+        .map((k) => `<Contents><Key>${xmlEscape(k)}</Key></Contents>`)
+        .join('');
+      const nextTag = isTruncated
+        ? `<NextContinuationToken>${xmlEscape(remaining[2])}</NextContinuationToken>`
+        : '';
+      res
+        .writeHead(200, { 'content-type': 'application/xml' })
+        .end(
+          `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><IsTruncated>${isTruncated}</IsTruncated>${nextTag}${contents}</ListBucketResult>`,
+        );
+      return;
+    }
+
+    if (method === 'DELETE' && bucket && key) {
+      const store = buckets.get(bucket);
+      if (!store || !store.has(key)) {
+        res.writeHead(404).end();
+        return;
+      }
+      store.delete(key);
+      res.writeHead(204).end();
+      return;
+    }
+
+    if (method === 'DELETE' && bucket && !key) {
+      const store = buckets.get(bucket);
+      if (!store) {
+        res.writeHead(404).end();
+        return;
+      }
+      if (store.size > 0) {
+        res
+          .writeHead(409, { 'content-type': 'application/xml' })
+          .end('<Error><Code>BucketNotEmpty</Code></Error>');
+        return;
+      }
+      buckets.delete(bucket);
+      res.writeHead(204).end();
+      return;
+    }
+
+    res.writeHead(400).end('Unsupported mock S3 request');
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const port = (server.address() as { port: number }).port;
+    await fn({
+      endpoint: `http://127.0.0.1:${port}`,
+      buckets,
+      requests,
+      setHealthStatus: (code) => {
+        healthStatus = code;
+      },
+      setNextError: (status) => {
+        nextError = status;
+      },
+    });
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}
 
 describe('jest-preset test-infra unit tests', () => {
   it.each([
@@ -94,6 +243,7 @@ describe('jest-preset test-infra unit tests', () => {
       'redis',
       'keycloak',
       'centrifugo',
+      'minio',
     ]);
     expect(SHARED_CONTAINERS).toEqual({
       mongo: 'pmtest-mongodb',
@@ -101,6 +251,7 @@ describe('jest-preset test-infra unit tests', () => {
       redis: 'pmtest-redis',
       keycloak: 'pmtest-keycloak',
       centrifugo: 'pmtest-centrifugo',
+      minio: 'pmtest-minio',
     });
     expect(defaults.mongoPort).toBe(27117);
     expect(defaults.rabbitmqPort).toBe(25672);
@@ -108,11 +259,16 @@ describe('jest-preset test-infra unit tests', () => {
     expect(defaults.redisPort).toBe(26379);
     expect(defaults.keycloakPort).toBe(28081);
     expect(defaults.centrifugoPort).toBe(28000);
+    expect(defaults.minioPort).toBe(29000);
     expect(defaults.mongoUri).toBe(
       'mongodb://127.0.0.1:27117/?replicaSet=rs0&directConnection=true',
     );
     expect(defaults.rabbitmqUri).toBe('amqp://guest:guest@127.0.0.1:25672');
     expect(defaults.redisUri).toBe('redis://127.0.0.1:26379');
+    expect(defaults.minioEndpoint).toBe('http://127.0.0.1:29000');
+    expect(defaults.minioAccessKey).toBe('pmtest-minio');
+    expect(defaults.minioSecretKey).toBe('pmtest-minio-secret');
+    expect(defaults.minioRegion).toBe('us-east-1');
 
     const overridden = getSharedInfraConfig({
       PMTEST_HOST: 'localhost',
@@ -122,6 +278,10 @@ describe('jest-preset test-infra unit tests', () => {
       PMTEST_REDIS_PORT: '36379',
       PMTEST_KEYCLOAK_PORT: '38081',
       PMTEST_CENTRIFUGO_PORT: '38000',
+      PMTEST_MINIO_PORT: '39000',
+      PMTEST_MINIO_ACCESS_KEY: 'custom-ak',
+      PMTEST_MINIO_SECRET_KEY: 'custom-sk',
+      PMTEST_MINIO_REGION: 'eu-west-1',
     });
     expect(overridden.mongoUri).toBe(
       'mongodb://localhost:37117/?replicaSet=rs0&directConnection=true',
@@ -133,6 +293,10 @@ describe('jest-preset test-infra unit tests', () => {
     expect(overridden.centrifugoWsUrl).toBe(
       'ws://localhost:38000/connection/websocket',
     );
+    expect(overridden.minioEndpoint).toBe('http://localhost:39000');
+    expect(overridden.minioAccessKey).toBe('custom-ak');
+    expect(overridden.minioSecretKey).toBe('custom-sk');
+    expect(overridden.minioRegion).toBe('eu-west-1');
   });
 
   it('encodes and parses RESP replies including UTF-8 multibyte strings, nulls, and nested SCAN arrays', () => {
@@ -197,5 +361,123 @@ describe('jest-preset test-infra unit tests', () => {
     await expect(
       acquireTestInfra({ project: 'p', services: ['mongo'], mode: 'bad' as any }),
     ).rejects.toThrow(/mode/);
+  });
+
+  it('builds DNS-safe MinIO bucket names <= 63 chars with deterministic overflow hashing', () => {
+    const scopeId = buildScopeId('W-File-Mgmt', 'Int_Test', 'ab12cd34');
+    const bucket = buildMinioBucketName(scopeId);
+    expect(bucket).toMatch(/^[a-z0-9][a-z0-9-]*[a-z0-9]$/);
+    expect(bucket).not.toContain('_');
+    expect(bucket.length).toBeLessThanOrEqual(63);
+
+    const sub = buildMinioBucketName(scopeId, 'Extra_Files!');
+    expect(sub).toBe(`${bucket}-extra-files`);
+    expect(sub.length).toBeLessThanOrEqual(63);
+
+    const hugeScope = 't_' + 'a'.repeat(58);
+    const capped = buildMinioBucketName(hugeScope, 'very_long_sub_bucket_overflow');
+    expect(capped.length).toBeLessThanOrEqual(63);
+    expect(capped).toMatch(/^[a-z0-9-]+$/);
+    expect(buildMinioBucketName('___', '---')).toBe('t-scope');
+  });
+
+  it('parses S3 ListObjectsV2 XML including entities and pagination token', () => {
+    const parsed = parseListObjectsV2Xml(
+      `<ListBucketResult>
+        <IsTruncated>true</IsTruncated>
+        <NextContinuationToken>tok&amp;1</NextContinuationToken>
+        <Contents><Key>task/a &amp; b &lt;1&gt; &#39;x&#39;.txt</Key></Contents>
+        <Contents><Key>task/plain.pdf</Key></Contents>
+      </ListBucketResult>`,
+    );
+    expect(parsed).toEqual({
+      keys: ["task/a & b <1> 'x'.txt", 'task/plain.pdf'],
+      isTruncated: true,
+      nextContinuationToken: 'tok&1',
+    });
+  });
+
+  it('probes MinIO health, creates buckets idempotently, and deletes paginated objects and buckets', async () => {
+    await withMockMinioServer(async ({ endpoint, buckets, requests, setHealthStatus, setNextError }) => {
+      expect(await probeMinio(endpoint, 1000)).toBe(true);
+      setHealthStatus(503);
+      expect(await probeMinio(endpoint, 1000)).toBe(false);
+      setHealthStatus(200);
+
+      await createMinioBucket(endpoint, 'ak', 'sk', 'us-east-1', 't-scope-1');
+      await createMinioBucket(endpoint, 'ak', 'sk', 'us-east-1', 't-scope-1'); // 409 BucketAlreadyOwnedByYou
+      expect(buckets.has('t-scope-1')).toBe(true);
+      expect(requests.find((r) => r.method === 'PUT')?.authorization).toMatch(
+        /^AWS4-HMAC-SHA256 Credential=ak\/\d{8}\/us-east-1\/s3\/aws4_request/,
+      );
+
+      setNextError(500);
+      await expect(
+        createMinioBucket(endpoint, 'ak', 'sk', 'us-east-1', 't-scope-fail'),
+      ).rejects.toThrow(/Failed to create MinIO bucket/);
+
+      buckets.get('t-scope-1')!.set('task/1/hello world & more!.txt', 'a');
+      buckets.get('t-scope-1')!.set('task/2/file(1).pdf', 'b');
+      buckets.get('t-scope-1')!.set('task/3/c.png', 'c');
+      await deleteMinioBuckets(endpoint, 'ak', 'sk', 'us-east-1', [
+        't-scope-1',
+        't-scope-missing',
+      ]);
+      expect(buckets.has('t-scope-1')).toBe(false);
+
+      buckets.set('t-scope-err', new Map([['k1', 'v']]));
+      setNextError(500);
+      await expect(
+        deleteMinioBuckets(endpoint, 'ak', 'sk', 'us-east-1', ['t-scope-err']),
+      ).rejects.toThrow(/Failed to list MinIO bucket/);
+    });
+  });
+
+  it('acquires shared MinIO scope, enforces bucket ownership, and cleans up tracked buckets', async () => {
+    const savedEndpoint = process.env.PMTEST_MINIO_ENDPOINT;
+    const savedLeaseDir = process.env.PMTEST_LEASE_DIR;
+    const leaseDir = mkdtempSync(path.join(tmpdir(), 'ti5f-minio-lease-'));
+    try {
+      await withMockMinioServer(async ({ endpoint, buckets }) => {
+        process.env.PMTEST_MINIO_ENDPOINT = endpoint;
+        process.env.PMTEST_LEASE_DIR = leaseDir;
+
+        const scope = await acquireTestInfra({
+          project: 'fm-test',
+          suite: 'minio',
+          services: ['minio'],
+          mode: 'shared',
+        });
+        try {
+          expect(scope.mode).toBe('shared');
+          expect(scope.minio).toBeDefined();
+          expect(buckets.has(scope.minio!.bucket)).toBe(true);
+          expect(scope.minio!.trackedBuckets).toEqual([scope.minio!.bucket]);
+
+          const extra = await scope.minio!.createBucket(scope.minio!.bucketName('extra'));
+          expect(buckets.has(extra)).toBe(true);
+          expect(scope.minio!.trackedBuckets).toEqual([scope.minio!.bucket, extra]);
+
+          await expect(scope.minio!.createBucket('pm-files')).rejects.toThrow(
+            /Refusing non-test MinIO bucket/,
+          );
+          expect(() => scope.minio!.trackBucket('pm-files')).toThrow(
+            /Refusing non-test MinIO bucket/,
+          );
+
+          buckets.get(scope.minio!.bucket)!.set('task-attachments/task/t1/f1', 'data');
+        } finally {
+          await scope.cleanup();
+        }
+        expect(buckets.size).toBe(0);
+        expect(readdirSync(leaseDir)).toEqual([]);
+      });
+    } finally {
+      if (savedEndpoint === undefined) delete process.env.PMTEST_MINIO_ENDPOINT;
+      else process.env.PMTEST_MINIO_ENDPOINT = savedEndpoint;
+      if (savedLeaseDir === undefined) delete process.env.PMTEST_LEASE_DIR;
+      else process.env.PMTEST_LEASE_DIR = savedLeaseDir;
+      rmSync(leaseDir, { recursive: true, force: true });
+    }
   });
 });

@@ -3,6 +3,7 @@
 const {
   ALL_SERVICES,
   SHARED_CONTAINERS,
+  buildMinioBucketName,
   buildMongoDbName,
   buildScopeId,
   getSharedInfraConfig,
@@ -14,8 +15,10 @@ const {
   startDisposableServices,
 } = require('./disposable.cjs');
 const {
+  createMinioBucket,
   createRabbitMQVhost,
   deleteKeycloakRealms,
+  deleteMinioBuckets,
   deleteRabbitMQVhost,
   deleteRedisPrefix,
   dropMongoDatabases,
@@ -119,6 +122,7 @@ async function acquireTestInfra(rawOptions) {
   const trackedMongoDbs = new Set();
   const trackedKeycloakRealms = new Set();
   const trackedCentrifugoChannels = new Set();
+  const trackedMinioBuckets = new Set();
   let createdRabbitVhost = null;
   let createdRedisKeyPrefix = null;
 
@@ -127,6 +131,7 @@ async function acquireTestInfra(rawOptions) {
   let redisScope;
   let keycloakScope;
   let centrifugoScope;
+  let minioScope;
   const lease = createScopeLease(scopeId);
 
   const cleanup = async () => {
@@ -190,6 +195,17 @@ async function acquireTestInfra(rawOptions) {
                 keycloakScope.adminUser,
                 keycloakScope.adminPassword,
                 [...trackedKeycloakRealms],
+              ),
+            )
+          : Promise.resolve(),
+        minioScope && minioScope.shared && trackedMinioBuckets.size > 0
+          ? capture('minio.deleteBuckets', () =>
+              deleteMinioBuckets(
+                minioScope.endpoint,
+                minioScope.accessKey,
+                minioScope.secretKey,
+                minioScope.region,
+                [...trackedMinioBuckets],
               ),
             )
           : Promise.resolve(),
@@ -393,6 +409,78 @@ async function acquireTestInfra(rawOptions) {
       };
     }
 
+    if (options.services.includes('minio')) {
+      const dispMinio = disposable?.services.minio;
+      const shared = !dispMinio;
+      const endpoint = dispMinio ? dispMinio.endpoint : config.minioEndpoint;
+      const accessKey = dispMinio ? dispMinio.accessKey : config.minioAccessKey;
+      const secretKey = dispMinio ? dispMinio.secretKey : config.minioSecretKey;
+      const region = dispMinio ? dispMinio.region : config.minioRegion;
+      const ownedBucketBase = buildMinioBucketName(scopeId);
+      const isOwnedBucket = (name) =>
+        name === ownedBucketBase || name.startsWith(`${ownedBucketBase}-`);
+
+      const assertValidBucket = (name) => {
+        if (typeof name !== 'string' || !name.trim()) {
+          throw new Error('MinIO bucket name must be a non-empty string');
+        }
+        const trimmed = name.trim();
+        if (shared && !isOwnedBucket(trimmed)) {
+          throw new Error(
+            `Refusing non-test MinIO bucket "${trimmed}" on shared infra; use bucketName()`,
+          );
+        }
+        return trimmed;
+      };
+
+      const trackBucket = (name) => {
+        const trimmed = assertValidBucket(name);
+        trackedMinioBuckets.add(trimmed);
+        if (shared) {
+          lease.update({
+            minio: {
+              endpoint,
+              accessKey,
+              secretKey,
+              region,
+              buckets: [...trackedMinioBuckets],
+            },
+          });
+        }
+        return trimmed;
+      };
+
+      const bucketName = (subName) =>
+        trackBucket(buildMinioBucketName(scopeId, subName));
+
+      const createBucket = async (name) => {
+        const target =
+          name !== undefined && name !== null && String(name).trim() !== ''
+            ? assertValidBucket(name)
+            : bucketName();
+        trackBucket(target);
+        await createMinioBucket(endpoint, accessKey, secretKey, region, target);
+        return target;
+      };
+
+      const bucket = await createBucket(ownedBucketBase);
+
+      minioScope = {
+        shared,
+        endpoint,
+        accessKey,
+        secretKey,
+        region,
+        bucket,
+        bucketName,
+        createBucket,
+        trackBucket,
+        get trackedBuckets() {
+          return [...trackedMinioBuckets];
+        },
+      };
+    }
+
     const usedShared = options.services.some((svc) => sharedReadyMap[svc]);
     const usedDisposable = disposableNeeded.length > 0;
     const effectiveMode =
@@ -410,6 +498,7 @@ async function acquireTestInfra(rawOptions) {
       redis: redisScope,
       keycloak: keycloakScope,
       centrifugo: centrifugoScope,
+      minio: minioScope,
       cleanup,
     };
   } catch (error) {
@@ -448,6 +537,7 @@ module.exports = {
   isSharedServiceReady,
   buildScopeId,
   buildMongoDbName,
+  buildMinioBucketName,
   withMongoDatabaseName,
   withRabbitMQVhost,
   acquireTestInfra,

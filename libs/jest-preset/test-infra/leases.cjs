@@ -5,7 +5,7 @@ const { homedir } = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const {
-  deleteKeycloakRealms, deleteRabbitMQVhost, deleteRedisPrefix,
+  deleteKeycloakRealms, deleteMinioBuckets, deleteRabbitMQVhost, deleteRedisPrefix,
   dropMongoDatabases, removeCentrifugoHistories,
 } = require('./probes.cjs');
 
@@ -76,6 +76,11 @@ function validateOwnedManifest(manifest, filename) {
   if (r.centrifugo && (!Array.isArray(r.centrifugo.channels) || !r.centrifugo.channels.every((name) => name.startsWith(`${id}#`) || name.startsWith(`${id}_`)))) {
     throw new Error(`Refusing non-test Centrifugo channel in lease ${id}`);
   }
+  const ownedBucketBase = id.replace(/_/g, '-');
+  const ownedBucket = (name) => name === ownedBucketBase || name.startsWith(`${ownedBucketBase}-`);
+  if (r.minio && (!Array.isArray(r.minio.buckets) || !r.minio.buckets.every((name) => typeof name === 'string' && ownedBucket(name)))) {
+    throw new Error(`Refusing non-test MinIO bucket in lease ${id}`);
+  }
   return true;
 }
 
@@ -112,6 +117,7 @@ async function reapExpiredTestScopes({ directory = leaseDirectory(), now = Date.
       if (r.redis) await deleteRedisPrefix(r.redis.uri, r.redis.keyPrefix);
       if (r.keycloak) await deleteKeycloakRealms(r.keycloak.url, r.keycloak.adminUser, r.keycloak.adminPassword, r.keycloak.realms);
       if (r.centrifugo) await removeCentrifugoHistories(r.centrifugo.apiUrl, r.centrifugo.apiKey, r.centrifugo.channels);
+      if (r.minio) await deleteMinioBuckets(r.minio.endpoint, r.minio.accessKey, r.minio.secretKey, r.minio.region, r.minio.buckets);
       if (r.disposable) removeOwnedDockerResources(manifest.scopeId);
       unlinkSync(file);
       removed.push(manifest.scopeId);

@@ -1,9 +1,11 @@
 'use strict';
 
 const { execFileSync, spawnSync } = require('node:child_process');
+const { DEFAULT_MINIO_IMAGE } = require('./defaults.cjs');
 const {
   probeCentrifugo,
   probeKeycloak,
+  probeMinio,
   probeMongo,
   probeRabbitMQ,
   probeRedis,
@@ -288,6 +290,58 @@ async function startDisposableServices(neededServices, options, scopeId, label) 
             url,
             adminUser: 'admin',
             adminPassword: 'admin',
+          };
+        })(),
+      );
+    }
+
+    if (needed.has('minio')) {
+      tasks.push(
+        (async () => {
+          const cfg = options.minio || {};
+          const image = cfg.image || process.env.MINIO_IMAGE || DEFAULT_MINIO_IMAGE;
+          const accessKey = cfg.accessKey || 'pmtest-minio';
+          const secretKey = cfg.secretKey || 'pmtest-minio-secret';
+          const region = cfg.region || 'us-east-1';
+          const name = `${containerPrefix}-${scopeId}-minio`;
+          const id = docker([
+            'run',
+            '--detach',
+            '--rm',
+            '--name',
+            name,
+            '--label',
+            `ao.session=${label}`,
+            '--label',
+            `pmtest.scope=${scopeId}`,
+            '--label',
+            'pmtest.owner=pmtest-scope-v1',
+            '--publish',
+            '127.0.0.1::9000',
+            '--env',
+            `MINIO_ROOT_USER=${accessKey}`,
+            '--env',
+            `MINIO_ROOT_PASSWORD=${secretKey}`,
+            '--env',
+            'MINIO_API_CORS_ALLOW_ORIGIN=*',
+            image,
+            'server',
+            '/data',
+          ]);
+          containerIds.push(id);
+          const port = getPublishedPort(id, 9000);
+          const endpoint = `http://127.0.0.1:${port}`;
+          await waitUntil(
+            () => probeMinio(endpoint, 1500),
+            deadline,
+            'disposable MinIO',
+          );
+          results.minio = {
+            containerId: id,
+            endpoint,
+            accessKey,
+            secretKey,
+            region,
           };
         })(),
       );

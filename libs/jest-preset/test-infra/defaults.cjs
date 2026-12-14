@@ -8,6 +8,7 @@ const ALL_SERVICES = Object.freeze([
   'redis',
   'keycloak',
   'centrifugo',
+  'minio',
 ]);
 
 const SHARED_CONTAINERS = Object.freeze({
@@ -16,7 +17,10 @@ const SHARED_CONTAINERS = Object.freeze({
   redis: 'pmtest-redis',
   keycloak: 'pmtest-keycloak',
   centrifugo: 'pmtest-centrifugo',
+  minio: 'pmtest-minio',
 });
+
+const DEFAULT_MINIO_IMAGE = 'pgsty/minio:RELEASE.2026-08-04T00-00-00Z';
 
 function parsePort(raw, fallback, label) {
   if (raw === undefined || String(raw).trim() === '') return fallback;
@@ -103,6 +107,21 @@ function getSharedInfraConfig(env = process.env) {
       env.PMTEST_CENTRIFUGO_HMAC_SECRET.trim()) ||
     'pmtest-centrifugo-hmac-secret';
 
+  const minioPort = parsePort(env.PMTEST_MINIO_PORT, 29000, 'PMTEST_MINIO_PORT');
+  const minioEndpoint =
+    (env.PMTEST_MINIO_ENDPOINT && env.PMTEST_MINIO_ENDPOINT.trim()) ||
+    `http://${host}:${minioPort}`;
+  const minioAccessKey =
+    (env.PMTEST_MINIO_ACCESS_KEY && env.PMTEST_MINIO_ACCESS_KEY.trim()) ||
+    'pmtest-minio';
+  const minioSecretKey =
+    env.PMTEST_MINIO_SECRET_KEY !== undefined &&
+    env.PMTEST_MINIO_SECRET_KEY !== ''
+      ? env.PMTEST_MINIO_SECRET_KEY
+      : 'pmtest-minio-secret';
+  const minioRegion =
+    (env.PMTEST_MINIO_REGION && env.PMTEST_MINIO_REGION.trim()) || 'us-east-1';
+
   return Object.freeze({
     host,
     mongoPort,
@@ -126,6 +145,11 @@ function getSharedInfraConfig(env = process.env) {
     centrifugoWsUrl,
     centrifugoApiKey,
     centrifugoHmacSecret,
+    minioPort,
+    minioEndpoint,
+    minioAccessKey,
+    minioSecretKey,
+    minioRegion,
   });
 }
 
@@ -189,13 +213,46 @@ function withRabbitMQVhost(baseUri, vhost) {
   return url.toString();
 }
 
+function sanitizeBucketSegment(value, maxLen) {
+  const cleaned = String(value)
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  if (!maxLen || cleaned.length <= maxLen) {
+    return cleaned;
+  }
+  return cleaned.slice(0, maxLen).replace(/-+$/g, '');
+}
+
+function buildMinioBucketName(scopeId, subName) {
+  const base = sanitizeBucketSegment(scopeId, 40) || 't-scope';
+  if (subName === undefined || subName === null || String(subName).trim() === '') {
+    return base;
+  }
+  const sub = sanitizeBucketSegment(subName, 20);
+  if (!sub) return base;
+  const candidate = `${base}-${sub}`;
+  if (candidate.length <= 63) {
+    return candidate;
+  }
+  const suffixHash = createHash('sha256')
+    .update(String(subName))
+    .digest('hex')
+    .slice(0, 6);
+  const maxBaseLen = Math.max(1, 63 - 1 - suffixHash.length);
+  return `${base.slice(0, maxBaseLen).replace(/-+$/g, '')}-${suffixHash}`;
+}
+
 module.exports = {
   ALL_SERVICES,
   SHARED_CONTAINERS,
+  DEFAULT_MINIO_IMAGE,
   getSharedInfraConfig,
   sanitizeSegment,
   buildScopeId,
   buildMongoDbName,
+  buildMinioBucketName,
   withMongoDatabaseName,
   withRabbitMQVhost,
 };

@@ -1,4 +1,5 @@
 import { execFileSync, fork } from 'node:child_process';
+import { createHmac } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -6,7 +7,7 @@ import { join } from 'node:path';
 import * as amqp from 'amqplib';
 import { MongoClient } from 'mongodb';
 const { acquireTestInfra, reapExpiredTestScopes } = require('../test-infra/index.cjs');
-const { withRedisConnection } = require('../test-infra/probes.cjs');
+const { signS3Request, withRedisConnection } = require('../test-infra/probes.cjs');
 
 describe('jest-preset standalone test-infra integration', () => {
   jest.setTimeout(150_000);
@@ -65,6 +66,99 @@ describe('jest-preset standalone test-infra integration', () => {
     } finally {
       await scope.cleanup();
       await scope.cleanup(); // Idempotent second call
+    }
+
+    const leftover = execFileSync(
+      'docker',
+      ['ps', '-a', '--filter', `label=pmtest.scope=${scope.scopeId}`, '--format', '{{.ID}}'],
+      { encoding: 'utf8' },
+    ).trim();
+    expect(leftover).toBe('');
+  });
+
+  it('starts disposable MinIO, creates bucket, accepts presigned POST upload, and cleans up', async () => {
+    const scope = await acquireTestInfra({
+      project: 'jest-preset',
+      suite: 'disp-minio',
+      services: ['minio'],
+      mode: 'disposable',
+    });
+    expect(scope.mode).toBe('disposable');
+    expect(scope.minio?.shared).toBe(false);
+    const minio = scope.minio!;
+
+    try {
+      const bucket = await minio.createBucket('pm-files');
+      expect(bucket).toBe('pm-files');
+
+      const now = new Date();
+      const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '');
+      const dateStamp = amzDate.slice(0, 8);
+      const credential = `${minio.accessKey}/${dateStamp}/${minio.region}/s3/aws4_request`;
+      const expiration = new Date(now.getTime() + 300_000).toISOString();
+      const key = 'task-attachments/task/fm-1/file-1';
+      const policy = {
+        expiration,
+        conditions: [
+          { bucket },
+          ['eq', '$key', key],
+          ['eq', '$Content-Type', 'text/plain'],
+          ['content-length-range', 1, 1024],
+          { 'x-amz-algorithm': 'AWS4-HMAC-SHA256' },
+          { 'x-amz-credential': credential },
+          { 'x-amz-date': amzDate },
+        ],
+      };
+      const policyB64 = Buffer.from(JSON.stringify(policy)).toString('base64');
+      const hmac = (k: string | Buffer, data: string) =>
+        createHmac('sha256', k).update(data).digest();
+      const kSigning = hmac(
+        hmac(hmac(hmac(`AWS4${minio.secretKey}`, dateStamp), minio.region), 's3'),
+        'aws4_request',
+      );
+      const signature = hmac(kSigning, policyB64).toString('hex');
+
+      const buildForm = (payload: string) => {
+        const form = new FormData();
+        form.set('bucket', bucket);
+        form.set('key', key);
+        form.set('Content-Type', 'text/plain');
+        form.set('x-amz-algorithm', 'AWS4-HMAC-SHA256');
+        form.set('x-amz-credential', credential);
+        form.set('x-amz-date', amzDate);
+        form.set('policy', policyB64);
+        form.set('x-amz-signature', signature);
+        form.set('file', new Blob([payload], { type: 'text/plain' }), 'hello.txt');
+        return form;
+      };
+
+      const uploadRes = await fetch(`${minio.endpoint}/${bucket}`, {
+        method: 'POST',
+        body: buildForm('hello fm-minio'),
+      });
+      expect([200, 204]).toContain(uploadRes.status);
+
+      const getUrl = `${minio.endpoint}/${bucket}/${key}`;
+      const getRes = await fetch(getUrl, {
+        headers: signS3Request({
+          method: 'GET',
+          url: getUrl,
+          accessKey: minio.accessKey,
+          secretKey: minio.secretKey,
+          region: minio.region,
+        }),
+      });
+      expect(getRes.status).toBe(200);
+      expect(await getRes.text()).toBe('hello fm-minio');
+
+      const oversizeRes = await fetch(`${minio.endpoint}/${bucket}`, {
+        method: 'POST',
+        body: buildForm('x'.repeat(2048)),
+      });
+      expect(oversizeRes.status).toBe(400);
+    } finally {
+      await scope.cleanup();
+      await scope.cleanup();
     }
 
     const leftover = execFileSync(
